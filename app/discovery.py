@@ -1,0 +1,146 @@
+"""Dealer discovery: company URL -> product category -> search -> scrape dealer sites -> store leads.
+
+No automatic emailing or calling happens here; it only finds and stores PUBLIC business
+contact details, using the safe scraper (SSRF guard, robots.txt respected).
+"""
+import re
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
+
+from sqlalchemy import select
+
+from .database import SessionLocal
+from .models import DealerLead, DiscoveryJob, utcnow
+from .scraper import ScrapeError, scrape_seller
+from .search import SearchError, search_web
+
+MIN_SCORE = 3
+
+# Marketplaces, directories, social and news sites: they block bots or are not dealers' own sites.
+BLOCKED_DOMAINS = [
+    "indiamart.com", "tradeindia.com", "justdial.com", "alibaba.com", "aliexpress.com", "amazon.in",
+    "amazon.com", "flipkart.com", "sulekha.com", "olx.in", "exportersindia.com", "made-in-china.com",
+    "facebook.com", "instagram.com", "linkedin.com", "youtube.com", "twitter.com", "x.com",
+    "pinterest.com", "reddit.com", "quora.com", "wikipedia.org", "medium.com", "google.com",
+    "yelp.com", "mapquest.com", "glassdoor.com", "naukri.com", "indeed.com", "zaubacorp.com",
+]
+DEALER_WORDS = ("dealer", "distributor", "authorized", "authorised", "reseller", "wholesale",
+                "showroom", "supplier", "retailer", "stockist")
+STOPWORDS = set("""
+the and for with from that this are our you your all any can has have was will not but more most
+best top leading lead manufacturer manufacturers manufacturing supplier suppliers exporter exporters
+company companies products product quality india indian private limited ltd pvt welcome home official
+website online buy shop store since years year offers offer range wide high solutions solution services
+service provides provide providing trusted premium customers customer about contact us new
+of in to is by at on as or an be it we ton tons kg litre liter mm cm watt watts kw hp star series model
+inch pro plus max
+""".split())
+
+
+def host_of(url: str) -> str:
+    return (urlparse(url).hostname or "").lower().removeprefix("www.")
+
+
+def is_blocked(host: str) -> bool:
+    return any(host == d or host.endswith("." + d) for d in BLOCKED_DOMAINS)
+
+
+def infer_category(profile: dict) -> str:
+    """Cheap guess of the product category from product names, else name/description."""
+    names = [p["name"] for p in profile.get("products", []) if p.get("name")]
+    text = " ".join(names) if names else " ".join([profile.get("name", ""), profile.get("description", "")])
+    brand = set(re.findall(r"[a-z]+", (profile.get("name") or "").lower()))
+    words = [w for w in re.findall(r"[a-z]{2,}", text.lower()) if w not in STOPWORDS and w not in brand]
+    return " ".join(w for w, _ in Counter(words).most_common(2))
+
+
+def build_queries(category: str, location: str | None) -> list:
+    where = f" in {location}" if location else " in India"
+    return [f"{category} dealers{where}", f"{category} distributor wholesale{where}"]
+
+
+def score_lead(profile: dict, snippet: str, category: str) -> int:
+    text = " ".join([profile.get("name", ""), profile.get("description", ""), snippet]).lower()
+    score = 0
+    cat_words = [w.rstrip("s") or w for w in re.findall(r"[a-z]{2,}", category.lower())]
+    if cat_words and any(re.search(r"\b" + re.escape(w), text) for w in cat_words):
+        score += 2
+    if any(word in text for word in DEALER_WORDS):
+        score += 2
+    score += 1 if profile.get("emails") else 0
+    score += 1 if profile.get("phones") else 0
+    return score
+
+
+def _pipeline(db, job: DiscoveryJob) -> None:
+    source = scrape_seller(job.source_url)
+    category = (job.category or infer_category(source)).strip()
+    if not category:
+        raise ScrapeError("Could not work out the product category. Please send 'category' yourself.")
+    job.category = category
+    db.commit()
+
+    own_host = host_of(job.source_url)
+    seen, candidates = set(), []
+    for query in build_queries(category, job.location):
+        for item in search_web(query, 10, BLOCKED_DOMAINS):
+            host = host_of(item["url"])
+            if not host or host in seen or is_blocked(host) or host == own_host or host.endswith("." + own_host):
+                continue
+            seen.add(host)
+            candidates.append({**item, "host": host, "query": query})
+
+    known = set(db.scalars(select(DealerLead.domain).where(DealerLead.company_id == job.company_id)))
+    fresh = [c for c in candidates if c["host"] not in known][: job.max_dealers]
+
+    def work(c):
+        parts = urlparse(c["url"])
+        try:
+            return c, scrape_seller(f"{parts.scheme}://{parts.netloc}/")
+        except ScrapeError:
+            return c, None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        scraped = list(pool.map(work, fresh))
+
+    saved = 0
+    for c, profile in scraped:
+        if not profile or not (profile["emails"] or profile["phones"]):
+            continue
+        score = score_lead(profile, c["title"] + " " + c["snippet"], category)
+        if score < MIN_SCORE:
+            continue
+        db.add(DealerLead(
+            company_id=job.company_id, job_id=job.id,
+            name=(profile["name"] or c["title"] or c["host"])[:200],
+            website=profile["website"], domain=c["host"],
+            emails=profile["emails"], phones=profile["phones"], gstins=profile["gstins"],
+            address=profile["address"], score=score, source_query=c["query"],
+        ))
+        saved += 1
+    job.found = saved
+
+
+def run_discovery(job_id: int) -> None:
+    """Runs in the background after the API has answered 202."""
+    db = SessionLocal()
+    try:
+        job = db.get(DiscoveryJob, job_id)
+        job.status = "running"
+        db.commit()
+        try:
+            _pipeline(db, job)
+            job.status = "done"
+        except (ScrapeError, SearchError) as exc:
+            db.rollback()
+            job = db.get(DiscoveryJob, job_id)
+            job.status, job.error = "failed", exc.message
+        except Exception:  # never leave a job stuck in "running"
+            db.rollback()
+            job = db.get(DiscoveryJob, job_id)
+            job.status, job.error = "failed", "Unexpected error"
+        job.finished_at = utcnow()
+        db.commit()
+    finally:
+        db.close()

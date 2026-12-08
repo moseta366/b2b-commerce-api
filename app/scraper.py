@@ -1,0 +1,363 @@
+"""Safe, polite scraper for public seller websites (business info only).
+
+Safety rules built in:
+- only http/https on ports 80/443, no embedded credentials
+- SSRF guard: every hostname (and every redirect hop) must resolve to a public IP
+- respects robots.txt, identifies itself with a bot User-Agent
+- 10 s timeout, max 3 redirects, max 2 MB of HTML, HTML pages only
+"""
+import ipaddress
+import json
+import re
+import socket
+from urllib.parse import unquote, urljoin, urlparse
+from urllib.robotparser import RobotFileParser
+
+import httpx
+from bs4 import BeautifulSoup
+
+BOT_NAME = "B2BCommerceBot"
+USER_AGENT = f"{BOT_NAME}/1.0"
+MAX_BYTES = 2_000_000
+TIMEOUT = 10.0
+MAX_REDIRECTS = 3
+ALLOWED_PORTS = {None, 80, 443}
+
+
+class ScrapeError(Exception):
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+# ---------------------------------------------------------------- SSRF guard
+def _blocked(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str.split("%")[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_public_url(url: str) -> str:
+    parts = urlparse(url.strip())
+    if parts.scheme not in ("http", "https"):
+        raise ScrapeError("Only http and https URLs are allowed")
+    if not parts.hostname:
+        raise ScrapeError("URL has no host name")
+    if parts.username or parts.password:
+        raise ScrapeError("URLs with embedded credentials are not allowed")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ScrapeError("Invalid port in URL")
+    if port not in ALLOWED_PORTS:
+        raise ScrapeError("Only ports 80 and 443 are allowed")
+    try:
+        infos = socket.getaddrinfo(
+            parts.hostname, port or (443 if parts.scheme == "https" else 80), type=socket.SOCK_STREAM
+        )
+    except socket.gaierror:
+        raise ScrapeError("Could not resolve the website address", 502)
+    for info in infos:
+        if _blocked(info[4][0]):
+            raise ScrapeError("This address is not allowed")
+    return url
+
+
+# ------------------------------------------------------------------ fetching
+def new_client() -> httpx.Client:
+    return httpx.Client(
+        timeout=TIMEOUT,
+        follow_redirects=False,  # we follow redirects ourselves, re-checking every hop
+        headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain"},
+    )
+
+
+def _fetch(url: str, allowed_types: tuple, client: httpx.Client):
+    """Returns (status_code, final_url, text). Text is empty for status >= 400."""
+    current = validate_public_url(url)
+    for _ in range(MAX_REDIRECTS + 1):
+        try:
+            with client.stream("GET", current) as resp:
+                if resp.is_redirect:
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise ScrapeError("Website sent an invalid redirect", 502)
+                    current = validate_public_url(urljoin(current, location))
+                    continue
+                if resp.status_code >= 400:
+                    return resp.status_code, current, ""
+                ctype = resp.headers.get("content-type", "").lower()
+                if not any(t in ctype for t in allowed_types):
+                    raise ScrapeError("URL does not point to a web page", 415)
+                body = bytearray()
+                for chunk in resp.iter_bytes():
+                    body.extend(chunk)
+                    if len(body) > MAX_BYTES:
+                        break
+                encoding = resp.encoding or "utf-8"
+                status = resp.status_code
+        except httpx.HTTPError:
+            raise ScrapeError("Could not reach the website", 502)
+        data = bytes(body[:MAX_BYTES])
+        try:
+            text = data.decode(encoding, errors="replace")
+        except LookupError:
+            text = data.decode("utf-8", errors="replace")
+        return status, current, text
+    raise ScrapeError("Too many redirects", 502)
+
+
+def allowed_by_robots(url: str, client: httpx.Client) -> bool:
+    p = urlparse(url)
+    try:
+        status, _, text = _fetch(f"{p.scheme}://{p.netloc}/robots.txt", ("text/",), client)
+    except ScrapeError:
+        return True  # the real fetch below will report any real problem
+    if status >= 500:
+        return False
+    if status >= 400:
+        return True  # no robots.txt
+    rp = RobotFileParser()
+    rp.parse(text.splitlines())
+    return rp.can_fetch(BOT_NAME, url)
+
+
+def fetch_page(url: str, client: httpx.Client):
+    if not allowed_by_robots(url, client):
+        raise ScrapeError("This website's robots.txt does not allow automated access", 403)
+    status, final_url, text = _fetch(url, ("text/html", "application/xhtml"), client)
+    if status >= 400:
+        raise ScrapeError(f"Website returned status {status}", 502)
+    return final_url, text
+
+
+# ---------------------------------------------------------------- extraction
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js")
+INDIAN_MOBILE_RE = re.compile(r"(?<!\d)(?:\+91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)")
+GSTIN_RE = re.compile(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b")
+ORG_TYPES = {"Organization", "Corporation", "LocalBusiness", "OnlineStore", "Store", "Manufacturer", "ProfessionalService"}
+SOCIAL_HOSTS = {
+    "linkedin.com": "linkedin", "facebook.com": "facebook", "instagram.com": "instagram",
+    "twitter.com": "twitter", "x.com": "twitter", "youtube.com": "youtube", "wa.me": "whatsapp",
+    "indiamart.com": "indiamart", "tradeindia.com": "tradeindia",
+}
+
+
+def _clean(value, limit: int = 500) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"\s+", " ", value).strip()[:limit]
+
+
+def _first_url(value, base_url: str) -> str:
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    if isinstance(value, dict):
+        value = value.get("url") or value.get("contentUrl") or ""
+    url = urljoin(base_url, value) if isinstance(value, str) and value else ""
+    return url if urlparse(url).scheme in ("http", "https") else ""
+
+
+def _types(node: dict) -> set:
+    t = node.get("@type", [])
+    return {t} if isinstance(t, str) else {x for x in t if isinstance(x, str)}
+
+
+def _ld_nodes(soup):
+    def walk(node):
+        if isinstance(node, list):
+            for n in node:
+                yield from walk(n)
+        elif isinstance(node, dict):
+            yield node
+            for key in ("@graph", "itemListElement", "item"):
+                if key in node:
+                    yield from walk(node[key])
+
+    for tag in soup.find_all("script", type="application/ld+json"):
+        try:
+            yield from walk(json.loads(tag.string or tag.get_text() or ""))
+        except (ValueError, TypeError):
+            continue
+
+
+def _address_from(value) -> str:
+    if isinstance(value, str):
+        return _clean(value, 300)
+    if isinstance(value, dict):
+        country = value.get("addressCountry")
+        if isinstance(country, dict):
+            country = country.get("name")
+        pieces = [value.get("streetAddress"), value.get("addressLocality"), value.get("addressRegion"),
+                  value.get("postalCode"), country]
+        return _clean(", ".join(p for p in pieces if isinstance(p, str) and p), 300)
+    return ""
+
+
+def _emails(soup, text: str) -> list:
+    found = [unquote(a["href"][7:]).split("?")[0] for a in soup.select('a[href^="mailto:"]')]
+    found += EMAIL_RE.findall(text)
+    out = []
+    for e in found:
+        e = e.strip().strip(".,;:").lower()
+        if EMAIL_RE.fullmatch(e) and not e.endswith(IMAGE_EXT) and e not in out:
+            out.append(e)
+    return out[:10]
+
+
+def _phones(soup, text: str) -> list:
+    raw = [unquote(a["href"][4:]) for a in soup.select('a[href^="tel:"]')]
+    raw += [m.group(0) for m in INDIAN_MOBILE_RE.finditer(text)]
+    seen, out = set(), []
+    for p in raw:
+        d = re.sub(r"\D", "", p)
+        if len(d) == 12 and d.startswith("91"):
+            d = d[2:]
+        elif len(d) == 11 and d.startswith("0"):
+            d = d[1:]
+        if len(d) < 8 or d in seen:
+            continue
+        seen.add(d)
+        out.append("+91" + d if len(d) == 10 else ("+" + d if p.strip().startswith("+") else d))
+    return out[:10]
+
+
+def _gstins(text: str) -> list:
+    out = []
+    for g in GSTIN_RE.findall(text):
+        if 1 <= int(g[:2]) <= 38 and g not in out:  # first two digits = state code
+            out.append(g)
+    return out[:3]
+
+
+def _social(soup, base_url: str, same_as) -> dict:
+    links = [urljoin(base_url, a["href"]) for a in soup.find_all("a", href=True)]
+    links += [s for s in (same_as if isinstance(same_as, list) else [same_as]) if isinstance(s, str)]
+    out = {}
+    for link in links:
+        host = (urlparse(link).hostname or "").lower().removeprefix("www.")
+        if "/share" in link or "sharer" in link:
+            continue
+        for domain, label in SOCIAL_HOSTS.items():
+            if host == domain or host.endswith("." + domain):
+                out.setdefault(label, link)
+    return out
+
+
+def _products(ld_nodes, base_url: str) -> list:
+    products = []
+    for n in ld_nodes:
+        if "Product" not in _types(n):
+            continue
+        offers = n.get("offers")
+        if isinstance(offers, list):
+            offers = offers[0] if offers else {}
+        offers = offers if isinstance(offers, dict) else {}
+        price = offers.get("price", offers.get("lowPrice"))
+        brand = n.get("brand")
+        products.append({
+            "name": _clean(n.get("name"), 200),
+            "description": _clean(n.get("description"), 300),
+            "sku": _clean(n.get("sku"), 64),
+            "brand": _clean(brand.get("name") if isinstance(brand, dict) else brand, 100),
+            "price": str(price) if price not in (None, "") else "",
+            "currency": _clean(offers.get("priceCurrency"), 3),
+            "image": _first_url(n.get("image"), base_url),
+            "url": _first_url(n.get("url"), base_url),
+        })
+        if len(products) >= 20:
+            break
+    return [p for p in products if p["name"]]
+
+
+def extract_profile(html: str, base_url: str) -> dict:
+    soup = BeautifulSoup(html, "html.parser")
+    ld_nodes = list(_ld_nodes(soup))  # read JSON-LD before scripts are removed
+    org = next((n for n in ld_nodes if _types(n) & ORG_TYPES), {})
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    text = soup.get_text(" ")
+
+    def meta(**attrs):
+        tag = soup.find("meta", attrs=attrs)
+        return _clean(tag.get("content", "")) if tag else ""
+
+    title = _clean(soup.title.get_text()) if soup.title else ""
+    icon = soup.find("link", rel=lambda r: r and any("icon" in x.lower() for x in (r if isinstance(r, list) else [r])))
+    address_tag = soup.find("address")
+    parsed = urlparse(base_url)
+
+    return {
+        "name": _clean(org.get("name"), 200) or meta(property="og:site_name") or meta(property="og:title") or title,
+        "description": _clean(org.get("description"), 500) or meta(name="description") or meta(property="og:description"),
+        "website": _first_url(org.get("url"), base_url) or f"{parsed.scheme}://{parsed.netloc}",
+        "logo_url": _first_url(org.get("logo"), base_url) or _first_url(meta(property="og:image"), base_url)
+        or (_first_url(icon.get("href"), base_url) if icon else ""),
+        "address": _address_from(org.get("address")) or (_clean(address_tag.get_text(" "), 300) if address_tag else ""),
+        "emails": _emails(soup, text) or ([_clean(org.get("email"), 120).lower()] if _clean(org.get("email")) else []),
+        "phones": _phones(soup, text),
+        "gstins": _gstins(text),
+        "social_links": _social(soup, base_url, org.get("sameAs", [])),
+        "products": _products(ld_nodes, base_url),
+    }
+
+
+def _extra_page(html: str, base_url: str):
+    """One same-site 'contact' (preferred) or 'about' page to look for contact details."""
+    soup = BeautifulSoup(html, "html.parser")
+    host = urlparse(base_url).hostname
+    for keyword in ("contact", "about"):
+        for a in soup.find_all("a", href=True):
+            href = a["href"].strip()
+            if href.startswith(("#", "mailto:", "tel:", "javascript:")):
+                continue
+            target = urljoin(base_url, href).split("#")[0]
+            if urlparse(target).hostname != host or target == base_url:
+                continue
+            if keyword in (a.get_text(" ") + " " + href).lower():
+                return target
+    return None
+
+
+def _merge(base: dict, extra: dict) -> None:
+    for key, limit in (("emails", 10), ("phones", 10), ("gstins", 3)):
+        base[key] = (base[key] + [x for x in extra[key] if x not in base[key]])[:limit]
+    for key in ("name", "description", "logo_url", "address"):
+        base[key] = base[key] or extra[key]
+    for label, link in extra["social_links"].items():
+        base["social_links"].setdefault(label, link)
+    base["products"] = base["products"] or extra["products"]
+
+
+def scrape_seller(url: str, client: httpx.Client = None) -> dict:
+    own = client is None
+    client = client or new_client()
+    try:
+        final_url, html = fetch_page(url, client)
+        data = extract_profile(html, final_url)
+        pages = [final_url]
+        extra = _extra_page(html, final_url)
+        if extra:
+            try:
+                extra_final, extra_html = fetch_page(extra, client)
+            except ScrapeError:
+                pass  # the extra page is optional
+            else:
+                pages.append(extra_final)
+                _merge(data, extract_profile(extra_html, extra_final))
+        data["pages_scraped"] = pages
+        return data
+    finally:
+        if own:
+            client.close()

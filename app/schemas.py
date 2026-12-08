@@ -1,7 +1,8 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, HttpUrl
 
 from .models import CompanyType, OrderStatus, QuoteStatus, RFQStatus, UserRole
 
@@ -196,3 +197,59 @@ class OrderOut(ORM):
 
 class OrderStatusUpdate(BaseModel):
     status: OrderStatus
+
+
+
+# ---------- Seller data scraping ----------
+class ScrapeRequest(BaseModel):
+    url: HttpUrl
+
+
+class ScrapedProfileOut(ORM):
+    id: int
+    url: str
+    domain: str
+    status: str
+    data: dict
+    created_at: datetime
+
+
+
+# ---------- Dealer discovery ----------
+class DiscoveryRequest(BaseModel):
+    url: HttpUrl
+    category: str | None = Field(default=None, max_length=80, description="e.g. 'air conditioner'. Optional, guessed from the site if empty")
+    location: str | None = Field(default=None, max_length=100, description="City or state, e.g. 'Pune'")
+    max_dealers: int = Field(default=10, ge=1, le=20)
+
+
+class DiscoveryJobOut(ORM):
+    id: int
+    source_url: str
+    category: str | None
+    location: str | None
+    max_dealers: int
+    status: str
+    found: int
+    error: str | None
+    created_at: datetime
+    finished_at: datetime | None
+
+
+class DealerLeadOut(ORM):
+    id: int
+    job_id: int
+    name: str
+    website: str
+    domain: str
+    emails: list[str]
+    phones: list[str]
+    gstins: list[str]
+    address: str
+    score: int
+    status: str
+    created_at: datetime
+
+
+class LeadStatusUpdate(BaseModel):
+    status: Literal["new", "contacted", "ignored"]

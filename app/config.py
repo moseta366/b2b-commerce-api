@@ -8,6 +8,9 @@ class Settings(BaseSettings):
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 60
     require_seller_verification: bool = False  # only verified sellers can list products
+    scrape_hourly_limit: int = 10  # scrape requests per company per hour
+    tavily_api_key: str | None = None  # web search key (free tier)
+    discovery_daily_limit: int = 15  # dealer-discovery jobs per company per day
     first_admin_email: str | None = None
     first_admin_password: str | None = None
     cors_origins: list[str] = ["*"]
@@ -16,3 +19,5 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
