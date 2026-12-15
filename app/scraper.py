@@ -145,7 +145,11 @@ def fetch_page(url: str, client: httpx.Client):
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js")
 INDIAN_MOBILE_RE = re.compile(r"(?<!\d)(?:\+91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)")
+INTL_PHONE_RE = re.compile(r"(?<![\w+])\+\d{1,3}[\s-]?\(?\d{2,5}\)?[\s-]?\d{3,5}[\s-]?\d{3,5}(?!\d)")
+AT_RE = re.compile(r"\s*[\[\(]\s*at\s*[\]\)]\s*", re.I)
+DOT_RE = re.compile(r"\s*[\[\(]\s*dot\s*[\]\)]\s*", re.I)
 GSTIN_RE = re.compile(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b")
+WHATSAPP_RE = re.compile(r"whatsapp\.com/send/?\?(?:[^#]*?&)?phone=(?:\+|%2[Bb])?(\d{8,15})|wa\.me/(?:\+|%2[Bb])?(\d{8,15})", re.I)
 ORG_TYPES = {"Organization", "Corporation", "LocalBusiness", "OnlineStore", "Store", "Manufacturer", "ProfessionalService"}
 SOCIAL_HOSTS = {
     "linkedin.com": "linkedin", "facebook.com": "facebook", "instagram.com": "instagram",
@@ -205,9 +209,20 @@ def _address_from(value) -> str:
     return ""
 
 
+def _cf_decode(hexstr: str) -> str:
+    """Cloudflare 'email protection' hides addresses as hex; this turns them back into text."""
+    try:
+        key = int(hexstr[:2], 16)
+        return "".join(chr(int(hexstr[i:i + 2], 16) ^ key) for i in range(2, len(hexstr), 2))
+    except ValueError:
+        return ""
+
+
 def _emails(soup, text: str) -> list:
     found = [unquote(a["href"][7:]).split("?")[0] for a in soup.select('a[href^="mailto:"]')]
-    found += EMAIL_RE.findall(text)
+    found += [_cf_decode(t["data-cfemail"]) for t in soup.select("[data-cfemail]")]
+    found += [_cf_decode(a["href"].split("#", 1)[1]) for a in soup.select('a[href*="email-protection#"]')]
+    found += EMAIL_RE.findall(DOT_RE.sub(".", AT_RE.sub("@", text)))
     out = []
     for e in found:
         e = e.strip().strip(".,;:").lower()
@@ -216,9 +231,28 @@ def _emails(soup, text: str) -> list:
     return out[:10]
 
 
-def _phones(soup, text: str) -> list:
+def _ld_contacts(org: dict):
+    """Email and telephone that a site lists in its structured data (JSON-LD), including contactPoint."""
+    emails, phones = [], []
+    nodes = [org]
+    cp = org.get("contactPoint")
+    nodes += [c for c in (cp if isinstance(cp, list) else [cp]) if isinstance(c, dict)]
+    for n in nodes:
+        for key, bucket in (("email", emails), ("telephone", phones)):
+            v = n.get(key)
+            for item in (v if isinstance(v, list) else [v]):
+                if isinstance(item, str) and item.strip():
+                    bucket.append(item.strip().replace("mailto:", "").replace("tel:", ""))
+    return emails, phones
+
+
+def _phones(soup, text: str, extra_raw=()) -> list:
     raw = [unquote(a["href"][4:]) for a in soup.select('a[href^="tel:"]')]
+    raw += [m.group(1) or m.group(2) for a in soup.find_all("a", href=True)
+            for m in [WHATSAPP_RE.search(a["href"])] if m]
+    raw += list(extra_raw)
     raw += [m.group(0) for m in INDIAN_MOBILE_RE.finditer(text)]
+    raw += [m.group(0) for m in INTL_PHONE_RE.finditer(text)]
     seen, out = set(), []
     for p in raw:
         d = re.sub(r"\D", "", p)
@@ -226,7 +260,7 @@ def _phones(soup, text: str) -> list:
             d = d[2:]
         elif len(d) == 11 and d.startswith("0"):
             d = d[1:]
-        if len(d) < 8 or d in seen:
+        if len(d) < 8 or len(d) > 15 or d in seen:
             continue
         seen.add(d)
         out.append("+91" + d if len(d) == 10 else ("+" + d if p.strip().startswith("+") else d))
@@ -297,6 +331,9 @@ def extract_profile(html: str, base_url: str) -> dict:
     icon = soup.find("link", rel=lambda r: r and any("icon" in x.lower() for x in (r if isinstance(r, list) else [r])))
     address_tag = soup.find("address")
     parsed = urlparse(base_url)
+    ld_emails, ld_phones = _ld_contacts(org)
+    emails = _emails(soup, text)
+    emails += [e.lower() for e in ld_emails if e.lower() not in emails and EMAIL_RE.fullmatch(e.lower())]
 
     return {
         "name": _clean(org.get("name"), 200) or meta(property="og:site_name") or meta(property="og:title") or title,
@@ -305,29 +342,41 @@ def extract_profile(html: str, base_url: str) -> dict:
         "logo_url": _first_url(org.get("logo"), base_url) or _first_url(meta(property="og:image"), base_url)
         or (_first_url(icon.get("href"), base_url) if icon else ""),
         "address": _address_from(org.get("address")) or (_clean(address_tag.get_text(" "), 300) if address_tag else ""),
-        "emails": _emails(soup, text) or ([_clean(org.get("email"), 120).lower()] if _clean(org.get("email")) else []),
-        "phones": _phones(soup, text),
+        "emails": emails[:10],
+        "phones": _phones(soup, text, ld_phones),
         "gstins": _gstins(text),
         "social_links": _social(soup, base_url, org.get("sameAs", [])),
         "products": _products(ld_nodes, base_url),
     }
 
 
-def _extra_page(html: str, base_url: str):
-    """One same-site 'contact' (preferred) or 'about' page to look for contact details."""
+def _extra_pages(html: str, base_url: str, limit: int = 2) -> list:
+    """Same-site pages likely to hold contact details: a 'contact' link, an 'about' link,
+    and, when the site has no contact link, the usual /contact and /contact-us addresses."""
     soup = BeautifulSoup(html, "html.parser")
     host = urlparse(base_url).hostname
+    out = []
     for keyword in ("contact", "about"):
         for a in soup.find_all("a", href=True):
             href = a["href"].strip()
             if href.startswith(("#", "mailto:", "tel:", "javascript:")):
                 continue
             target = urljoin(base_url, href).split("#")[0]
-            if urlparse(target).hostname != host or target == base_url:
+            if urlparse(target).hostname != host or target == base_url or target in out:
                 continue
             if keyword in (a.get_text(" ") + " " + href).lower():
-                return target
-    return None
+                out.append(target)
+                break
+    if not any("contact" in t.lower() for t in out):
+        root = f"{urlparse(base_url).scheme}://{urlparse(base_url).netloc}"
+        out += [t for t in (root + "/contact", root + "/contact-us") if t != base_url and t not in out]
+    return out[:limit]
+
+
+def _extra_page(html: str, base_url: str):
+    """The single best extra page (kept for older callers and tests)."""
+    pages = _extra_pages(html, base_url, limit=1)
+    return pages[0] if pages else None
 
 
 def _merge(base: dict, extra: dict) -> None:
@@ -347,15 +396,13 @@ def scrape_seller(url: str, client: httpx.Client = None) -> dict:
         final_url, html = fetch_page(url, client)
         data = extract_profile(html, final_url)
         pages = [final_url]
-        extra = _extra_page(html, final_url)
-        if extra:
+        for extra in _extra_pages(html, final_url):
             try:
                 extra_final, extra_html = fetch_page(extra, client)
             except ScrapeError:
-                pass  # the extra page is optional
-            else:
-                pages.append(extra_final)
-                _merge(data, extract_profile(extra_html, extra_final))
+                continue  # extra pages are optional
+            pages.append(extra_final)
+            _merge(data, extract_profile(extra_html, extra_final))
         data["pages_scraped"] = pages
         return data
     finally:

@@ -166,3 +166,43 @@ def test_scrape_endpoint(monkeypatch):
         # hourly rate limit
         monkeypatch.setattr(settings, "scrape_hourly_limit", 2)
         assert c.post(f"{API}/seller-scrape", headers=h, json={"url": "https://acme.test"}).status_code == 429
+
+
+def test_whatsapp_numbers_and_empty_icon():
+    from bs4 import BeautifulSoup
+    from app.scraper import _phones
+    html = ('<a href="https://web.whatsapp.com/send?phone=919922709560&text">w</a>'
+            '<a href="https://wa.me/919822011223">w2</a>'
+            '<a href="https://api.whatsapp.com/send/?phone=%2B919876543210&text=hi">w3</a>')
+    assert _phones(BeautifulSoup(html, "html.parser"), "") == ["+919922709560", "+919822011223", "+919876543210"]
+    assert extract_profile("<html><head><link rel=icon href=data:,></head></html>", "https://a.test/")["logo_url"] == ""
+
+
+def test_contacts_from_structured_data_cloudflare_and_obfuscated_text():
+    import json
+    ld = {"@type": "Organization", "name": "Moseta Test", "address": {"addressCountry": "IN"},
+          "telephone": "+91 98765 43210",
+          "contactPoint": [{"@type": "ContactPoint", "email": "hello@mosetatest.example", "telephone": "+91 20 4000 1234"}]}
+    # 'info@mosetatest.example' hidden the way Cloudflare does it (hex, XOR with first byte)
+    key = 0x42
+    hexmail = f"{key:02x}" + "".join(f"{ord(c) ^ key:02x}" for c in "info@mosetatest.example")
+    html = (
+        "<html><head><title>Moseta Test</title>"
+        f'<script type="application/ld+json">{json.dumps(ld)}</script></head><body>'
+        f'<a class="__cf_email__" data-cfemail="{hexmail}">[email protected]</a>'
+        "<p>Sales: sales [at] mosetatest [dot] example</p>"
+        "<p>Overseas: +44 20 7946 0958</p></body></html>"
+    )
+    data = scraper.extract_profile(html, "https://mosetatest.example/")
+    assert "hello@mosetatest.example" in data["emails"]      # from contactPoint
+    assert "info@mosetatest.example" in data["emails"]       # Cloudflare-hidden
+    assert "sales@mosetatest.example" in data["emails"]      # written as [at] / [dot]
+    assert "+919876543210" in data["phones"]                 # telephone in structured data
+    assert any(p.startswith("+44") for p in data["phones"])  # non-Indian number
+    assert len(data["phones"]) == len(set(data["phones"]))
+
+
+def test_contact_page_fallback_paths():
+    html = "<html><body><a href='/products'>Products</a></body></html>"
+    pages = scraper._extra_pages(html, "https://shop.example/")
+    assert pages == ["https://shop.example/contact", "https://shop.example/contact-us"]

@@ -199,7 +199,6 @@ class OrderStatusUpdate(BaseModel):
     status: OrderStatus
 
 
-
 # ---------- Seller data scraping ----------
 class ScrapeRequest(BaseModel):
     url: HttpUrl
@@ -212,7 +211,6 @@ class ScrapedProfileOut(ORM):
     status: str
     data: dict
     created_at: datetime
-
 
 
 # ---------- Dealer discovery ----------

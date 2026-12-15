@@ -3,3 +3,7 @@ __pycache__/
 *.db
 .env
 .pytest_cache/
+b2b.db*
+*.bak
+.env.*
+*.log

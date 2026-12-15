@@ -7,7 +7,7 @@ class Settings(BaseSettings):
     secret_key: str = "dev-only-secret-change-me-in-production-0123456789"
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 60
-    require_seller_verification: bool = False  # only verified sellers can list products
+    require_seller_verification: bool = False  # KYB gate: only verified sellers can list products
     scrape_hourly_limit: int = 10  # scrape requests per company per hour
     tavily_api_key: str | None = None  # web search key (free tier)
     discovery_daily_limit: int = 15  # dealer-discovery jobs per company per day
@@ -19,5 +19,3 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
-
-

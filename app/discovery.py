@@ -4,6 +4,7 @@ No automatic emailing or calling happens here; it only finds and stores PUBLIC b
 contact details, using the safe scraper (SSRF guard, robots.txt respected).
 """
 import re
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
@@ -16,6 +17,9 @@ from .scraper import ScrapeError, scrape_seller
 from .search import SearchError, search_web
 
 MIN_SCORE = 3
+SCAN_FACTOR = 4          # look at up to 4x the requested number of sites
+BATCH_SIZE = 8           # sites scraped per round
+TIME_BUDGET_SECONDS = 150  # stop starting new rounds after this long
 
 # Marketplaces, directories, social and news sites: they block bots or are not dealers' own sites.
 BLOCKED_DOMAINS = [
@@ -57,7 +61,18 @@ def infer_category(profile: dict) -> str:
 
 def build_queries(category: str, location: str | None) -> list:
     where = f" in {location}" if location else " in India"
-    return [f"{category} dealers{where}", f"{category} distributor wholesale{where}"]
+    return [
+        f"{category} dealers{where}",
+        f"{category} distributor wholesale{where}",
+        f"authorized {category} dealer{where}",
+        f"{category} showroom retailer{where}",
+        f"{category} supplier stockist{where}",
+    ]
+
+
+def queries_needed(max_dealers: int) -> int:
+    """More dealers wanted -> more search variations (each costs about 1 Tavily credit)."""
+    return min(5, 2 + (max(max_dealers, 1) - 1) // 5)
 
 
 def score_lead(profile: dict, snippet: str, category: str) -> int:
@@ -73,6 +88,18 @@ def score_lead(profile: dict, snippet: str, category: str) -> int:
     return score
 
 
+def merge_profiles(base: dict, extra: dict) -> None:
+    """Add what a second page of the same site found, without losing what the first page found."""
+    for key, limit in (("emails", 10), ("phones", 10), ("gstins", 3)):
+        have = base.get(key, [])
+        base[key] = (have + [x for x in extra.get(key, []) if x not in have])[:limit]
+    for key in ("name", "description", "logo_url", "address"):
+        base[key] = base.get(key) or extra.get(key, "")
+    for label, link in extra.get("social_links", {}).items():
+        base.setdefault("social_links", {}).setdefault(label, link)
+    base["products"] = base.get("products") or extra.get("products", [])
+
+
 def _pipeline(db, job: DiscoveryJob) -> None:
     source = scrape_seller(job.source_url)
     category = (job.category or infer_category(source)).strip()
@@ -83,8 +110,8 @@ def _pipeline(db, job: DiscoveryJob) -> None:
 
     own_host = host_of(job.source_url)
     seen, candidates = set(), []
-    for query in build_queries(category, job.location):
-        for item in search_web(query, 10, BLOCKED_DOMAINS):
+    for query in build_queries(category, job.location)[: queries_needed(job.max_dealers)]:
+        for item in search_web(query, 20, BLOCKED_DOMAINS):
             host = host_of(item["url"])
             if not host or host in seen or is_blocked(host) or host == own_host or host.endswith("." + own_host):
                 continue
@@ -92,33 +119,47 @@ def _pipeline(db, job: DiscoveryJob) -> None:
             candidates.append({**item, "host": host, "query": query})
 
     known = set(db.scalars(select(DealerLead.domain).where(DealerLead.company_id == job.company_id)))
-    fresh = [c for c in candidates if c["host"] not in known][: job.max_dealers]
+    # Many sites publish no contact or score too low, so look at more sites than the number asked for
+    # and stop as soon as enough good dealers are saved.
+    fresh = [c for c in candidates if c["host"] not in known][: job.max_dealers * SCAN_FACTOR]
 
     def work(c):
         parts = urlparse(c["url"])
-        try:
-            return c, scrape_seller(f"{parts.scheme}://{parts.netloc}/")
-        except ScrapeError:
-            return c, None
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        scraped = list(pool.map(work, fresh))
+        origin = f"{parts.scheme}://{parts.netloc}/"
+        profile = None
+        for page in dict.fromkeys([c["url"], origin]):  # the listing page itself often holds the phone number
+            try:
+                found = scrape_seller(page)
+            except ScrapeError:
+                continue
+            if profile is None:
+                profile = found
+            else:
+                merge_profiles(profile, found)
+        return c, profile
 
     saved = 0
-    for c, profile in scraped:
-        if not profile or not (profile["emails"] or profile["phones"]):
-            continue
-        score = score_lead(profile, c["title"] + " " + c["snippet"], category)
-        if score < MIN_SCORE:
-            continue
-        db.add(DealerLead(
-            company_id=job.company_id, job_id=job.id,
-            name=(profile["name"] or c["title"] or c["host"])[:200],
-            website=profile["website"], domain=c["host"],
-            emails=profile["emails"], phones=profile["phones"], gstins=profile["gstins"],
-            address=profile["address"], score=score, source_query=c["query"],
-        ))
-        saved += 1
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for i in range(0, len(fresh), BATCH_SIZE):
+            if saved >= job.max_dealers or time.monotonic() - started > TIME_BUDGET_SECONDS:
+                break
+            for c, profile in pool.map(work, fresh[i : i + BATCH_SIZE]):
+                if saved >= job.max_dealers:
+                    break
+                if not profile or not (profile["emails"] or profile["phones"]):
+                    continue
+                score = score_lead(profile, c["title"] + " " + c["snippet"], category)
+                if score < MIN_SCORE:
+                    continue
+                db.add(DealerLead(
+                    company_id=job.company_id, job_id=job.id,
+                    name=(profile["name"] or c["title"] or c["host"])[:200],
+                    website=profile["website"], domain=c["host"],
+                    emails=profile["emails"], phones=profile["phones"], gstins=profile["gstins"],
+                    address=profile["address"], score=score, source_query=c["query"],
+                ))
+                saved += 1
     job.found = saved
 
 

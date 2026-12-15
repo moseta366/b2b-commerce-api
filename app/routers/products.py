@@ -137,7 +137,7 @@ def update_product(
 def delete_product(
     product_id: int, seller: Company = Depends(require_seller), db: Session = Depends(get_db)
 ):
-    """Soft delete ? keeps order history intact."""
+    """Soft delete — keeps order history intact."""
     product = db.get(Product, product_id)
     if not product or product.seller_id != seller.id:
         raise HTTPException(404, "Product not found")

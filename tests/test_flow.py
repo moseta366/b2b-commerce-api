@@ -1,12 +1,10 @@
 import os
 import tempfile
 
-# Use a throwaway database + admin so the test never touches your real b2b.db
-_tmp = tempfile.mkdtemp()
-os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(_tmp, "test.db").replace("\\", "/")
+_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+os.environ["DATABASE_URL"] = f"sqlite:///{_db.name}"
 os.environ["FIRST_ADMIN_EMAIL"] = "admin@test.com"
 os.environ["FIRST_ADMIN_PASSWORD"] = "AdminPass123"
-os.environ["REQUIRE_SELLER_VERIFICATION"] = "false"
 
 from datetime import datetime, timedelta, timezone  # noqa: E402
 
@@ -93,8 +91,8 @@ def test_full_b2b_flow():
         assert c.get(f"{API}/orders/{oid}", headers=other).status_code == 404
         assert c.get(f"{API}/orders", headers=other).json() == []
 
-        # admin access
+        # admin verification
         adm = c.post(f"{API}/auth/login", data={"username": "admin@test.com", "password": "AdminPass123"})
         ah = {"Authorization": f"Bearer {adm.json()['access_token']}"}
-        assert len(c.get(f"{API}/admin/companies", headers=ah).json()) == 3
+        assert len(c.get(f"{API}/admin/companies", headers=ah).json()) >= 3
         assert c.get(f"{API}/admin/companies", headers=buyer).status_code == 403

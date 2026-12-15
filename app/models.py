@@ -176,7 +176,6 @@ class OrderItem(Base):
     unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
 
 
-
 class ScrapedProfile(Base):
     """Seller data extracted from a public website URL (unverified, for review)."""
     __tablename__ = "scraped_profiles"

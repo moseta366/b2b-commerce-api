@@ -7,7 +7,7 @@ from sqlalchemy import select
 from .config import settings
 from .database import Base, SessionLocal, engine
 from .models import User, UserRole
-from .routers import auth, companies, orders, products, rfq, scrape
+from .routers import auth, companies, orders, products, rfq, scrape, discovery
 from .security import hash_password
 
 
@@ -40,12 +40,10 @@ app.add_middleware(
     CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"]
 )
 
-for r in (auth.router, companies.router, products.router, rfq.router, orders.router, scrape.router):
+for r in (auth.router, companies.router, products.router, rfq.router, orders.router, scrape.router, discovery.router):
     app.include_router(r, prefix="/api/v1")
 
 
 @app.get("/health", tags=["Meta"])
 def health():
     return {"status": "ok"}
-
-
