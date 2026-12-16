@@ -218,7 +218,7 @@ class DiscoveryRequest(BaseModel):
     url: HttpUrl
     category: str | None = Field(default=None, max_length=80, description="e.g. 'air conditioner'. Optional, guessed from the site if empty")
     location: str | None = Field(default=None, max_length=100, description="City or state, e.g. 'Pune'")
-    max_dealers: int = Field(default=10, ge=1, le=20)
+    max_dealers: int = Field(default=10, ge=1, le=50)
 
 
 class DiscoveryJobOut(ORM):
