@@ -119,15 +119,41 @@ STRONG_DEALER_WORDS = ("dealer", "distributor", "authorized", "authorised", "res
 FOREIGN_WORDS = re.compile(
     r"\b(usa|u\.s\.a?|united states|america|uk|united kingdom|england|canada|australia|dubai|uae|china|"
     r"pakistan|nigeria|singapore|malaysia|new york|texas|california|arizona|florida|phoenix|los angeles|"
-    r"london|toronto|sydney|shandong|guangdong|shenzhen)\b", re.I)
+    r"london|toronto|sydney|shandong|guangdong|shenzhen|miami|naples|tampa|atlanta|houston|dallas|chicago)\b", re.I)
+US_ZIP_RE = re.compile(r",\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?\b")  # ", FL 33166"
+INDIA_PLACES = (
+    "india", "mumbai", "delhi", "bangalore", "bengaluru", "hyderabad", "chennai", "kolkata", "pune", "ahmedabad",
+    "surat", "jaipur", "lucknow", "kanpur", "nagpur", "indore", "bhopal", "patna", "chandigarh", "mohali",
+    "gurgaon", "gurugram", "noida", "ghaziabad", "faridabad", "ludhiana", "amritsar", "vadodara", "rajkot",
+    "coimbatore", "kochi", "cochin", "thiruvananthapuram", "visakhapatnam", "bhubaneswar", "ranchi", "raipur",
+    "guwahati", "dehradun", "agra", "varanasi", "meerut", "nashik", "thane", "madurai", "vijayawada",
+    "maharashtra", "gujarat", "rajasthan", "punjab", "haryana", "uttar pradesh", "madhya pradesh", "bihar",
+    "karnataka", "tamil nadu", "telangana", "andhra pradesh", "kerala", "odisha", "west bengal", "jharkhand",
+    "chhattisgarh", "uttarakhand", "assam", "himachal", "goa",
+)
+INDIA_PIN_RE = re.compile(r"\b[1-9]\d{5}\b")
 NOT_A_DEALER = re.compile(r"market research|research report|consulting|stock exchange|\bblog\b|news", re.I)
+
+
+def has_india_signal(profile: dict, snippet: str, host: str, location: str | None) -> bool:
+    """Clear proof the business is in India: a GSTIN, an Indian address or PIN, a .in site, or an Indian place name.
+    Needed because a US number such as 925-578-3293 looks like an Indian mobile once '+91' is put in front."""
+    if profile.get("gstins"):
+        return True
+    if host.endswith(".in"):
+        return True
+    address = profile.get("address", "") or ""
+    if re.search(r",\s*IN\s*$", address.strip()) or INDIA_PIN_RE.search(address):
+        return True
+    text = " ".join([profile.get("name", ""), profile.get("description", ""), address, snippet, location or ""]).lower()
+    return any(re.search(r"\b" + re.escape(place) + r"\b", text) for place in INDIA_PLACES)
 
 
 def looks_foreign_or_unrelated(profile: dict, snippet: str) -> bool:
     """True for pages from other countries (US address, 'Los Angeles'...) or research / news sites."""
     address = profile.get("address", "") or ""
     tail = re.search(r",\s*([A-Z]{2})\s*$", address.strip())
-    if tail and tail.group(1) != "IN":
+    if (tail and tail.group(1) != "IN") or US_ZIP_RE.search(address):
         return True
     text = " ".join([profile.get("name", ""), profile.get("description", ""), address, snippet])
     return bool(FOREIGN_WORDS.search(text) or NOT_A_DEALER.search(text))
@@ -218,6 +244,8 @@ def _pipeline(db, job: DiscoveryJob) -> None:
                 if not profile["phones"]:  # the point is to call dealers: an Indian phone number is required
                     continue
                 if looks_foreign_or_unrelated(profile, c["title"] + " " + c["snippet"]):
+                    continue
+                if not has_india_signal(profile, c["title"] + " " + c["snippet"], c["host"], job.location):
                     continue
                 if not is_dealer_page(profile, c["title"] + " " + c["snippet"], category):
                     continue

@@ -68,3 +68,24 @@ def test_indian_dealer_is_kept():
 
 def test_generic_supplier_without_dealer_word_is_rejected():
     assert not is_dealer_page({"name": "World Mart Export", "description": "Leading supplier and exporter of ac"}, "", "ac")
+
+
+from app.discovery import has_india_signal  # noqa: E402
+
+
+def test_us_style_number_without_india_proof_is_rejected():
+    galaxy = {"name": "Galaxy Heating & Air Conditioning", "description": "Heating and air conditioning", "address": ""}
+    assert not has_india_signal(galaxy, "", "galaxyservices.com", None)
+
+
+def test_india_proof_is_accepted():
+    assert has_india_signal({"name": "x", "gstins": ["24AAGCV5682A1ZF"]}, "", "x.com", None)
+    assert has_india_signal({"name": "x", "address": "Vesu, Surat, 395007"}, "", "x.com", None)
+    assert has_india_signal({"name": "x"}, "", "shantikrupa.in", None)
+    assert has_india_signal({"name": "Sabar Air", "description": "AC dealer in Ahmedabad"}, "", "sabarair.com", None)
+    assert has_india_signal({"name": "x"}, "", "x.com", "Mohali")
+
+
+def test_us_zip_address_is_foreign():
+    perdomo = {"name": "Perdomo", "address": "Find a Store Near You 7715 NW 62nd St, MIAMI, FL 33166 Naples Store"}
+    assert looks_foreign_or_unrelated(perdomo, "")
