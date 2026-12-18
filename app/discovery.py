@@ -115,10 +115,28 @@ def tidy_phones(phones: list) -> list:
     return [p for _, p in sorted(kept, key=lambda x: x[0])][:MAX_PHONES]
 
 
+STRONG_DEALER_WORDS = ("dealer", "distributor", "authorized", "authorised", "reseller", "showroom", "stockist", "retailer")
+FOREIGN_WORDS = re.compile(
+    r"\b(usa|u\.s\.a?|united states|america|uk|united kingdom|england|canada|australia|dubai|uae|china|"
+    r"pakistan|nigeria|singapore|malaysia|new york|texas|california|arizona|florida|phoenix|los angeles|"
+    r"london|toronto|sydney|shandong|guangdong|shenzhen)\b", re.I)
+NOT_A_DEALER = re.compile(r"market research|research report|consulting|stock exchange|\bblog\b|news", re.I)
+
+
+def looks_foreign_or_unrelated(profile: dict, snippet: str) -> bool:
+    """True for pages from other countries (US address, 'Los Angeles'...) or research / news sites."""
+    address = profile.get("address", "") or ""
+    tail = re.search(r",\s*([A-Z]{2})\s*$", address.strip())
+    if tail and tail.group(1) != "IN":
+        return True
+    text = " ".join([profile.get("name", ""), profile.get("description", ""), address, snippet])
+    return bool(FOREIGN_WORDS.search(text) or NOT_A_DEALER.search(text))
+
+
 def is_dealer_page(profile: dict, snippet: str, category: str) -> bool:
     """A real dealer lead must mention the product AND a dealer-type word (dealer, distributor, supplier...)."""
     text = " ".join([profile.get("name", ""), profile.get("description", ""), snippet]).lower()
-    return mentions_category(text, category) and any(word in text for word in DEALER_WORDS)
+    return mentions_category(text, category) and any(word in text for word in STRONG_DEALER_WORDS)
 
 
 def score_lead(profile: dict, snippet: str, category: str) -> int:
@@ -197,7 +215,9 @@ def _pipeline(db, job: DiscoveryJob) -> None:
                 if len(profile["phones"]) >= DIRECTORY_PHONE_COUNT:
                     continue
                 profile["phones"] = tidy_phones(profile["phones"])
-                if not (profile["emails"] or profile["phones"]):
+                if not profile["phones"]:  # the point is to call dealers: an Indian phone number is required
+                    continue
+                if looks_foreign_or_unrelated(profile, c["title"] + " " + c["snippet"]):
                     continue
                 if not is_dealer_page(profile, c["title"] + " " + c["snippet"], category):
                     continue

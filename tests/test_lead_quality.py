@@ -49,3 +49,22 @@ def test_foreign_and_directory_sites_blocked():
     assert is_blocked("saengineering.com.pk")
     assert is_blocked("bulkvyapar.in")
     assert not is_blocked("jasacplaza.com")
+
+
+from app.discovery import looks_foreign_or_unrelated  # noqa: E402
+
+
+def test_foreign_and_research_pages_are_rejected():
+    assert looks_foreign_or_unrelated({"name": "Genie Air", "address": "15041 Calvert Street, Los Angeles, CA, 91411, US"}, "")
+    assert looks_foreign_or_unrelated({"name": "Alien Air Conditioning", "description": "Serving Phoenix, Arizona"}, "")
+    assert looks_foreign_or_unrelated({"name": "Techsci Research", "description": "Market research reports"}, "")
+
+
+def test_indian_dealer_is_kept():
+    shop = {"name": "JAS AC Plaza", "description": "Authorized AC dealer in Mohali", "address": "Sco 74, Kharar, Mohali, 140301, IN"}
+    assert not looks_foreign_or_unrelated(shop, "")
+    assert is_dealer_page(shop, "", "ac")
+
+
+def test_generic_supplier_without_dealer_word_is_rejected():
+    assert not is_dealer_page({"name": "World Mart Export", "description": "Leading supplier and exporter of ac"}, "", "ac")

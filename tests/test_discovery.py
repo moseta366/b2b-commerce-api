@@ -40,7 +40,7 @@ def fake_scrape(url):
     if "flowers.test" in url:
         return dealer("Flower Shop", emails=["hi@flowers.test"], desc="Fresh flowers and bouquets")
     if "formula.test" in url:
-        return dealer("=HYPERLINK(evil)", emails=["info@formula.test"], desc="air conditioner distributor")
+        return dealer("=HYPERLINK(evil)", emails=["info@formula.test"], phones=["+919822011223"], desc="air conditioner distributor")
     raise ScrapeError("This website's robots.txt does not allow automated access", 403)
 
 
@@ -139,7 +139,7 @@ def test_keeps_scanning_until_enough_dealers_are_saved(monkeypatch):
             return dict(BRAND)
         i = int(url.split("site")[1].split(".")[0])
         # only every third site publishes an email
-        return dealer(f"Site {i}", emails=[f"a@site{i}.test"] if i % 3 == 2 else ())
+        return dealer(f"Site {i}", emails=[f"a@site{i}.test"], phones=[f"+91982201{i:04d}"]) if i % 3 == 2 else dealer(f"Site {i}")
 
     monkeypatch.setattr(discovery, "scrape_seller", scrape)
     monkeypatch.setattr(discovery, "search_web", lambda q, n, ex: results)
