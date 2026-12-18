@@ -326,10 +326,29 @@ def _phones(soup, text: str, extra_raw=()) -> list:
     return out[:10]
 
 
+GST_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+# "GSTIN: 06 CKXPM 8730 L 1Z9", "GST No. 06-CKXPM8730L-1Z9": the number written with spaces or dashes after a GST label
+GST_LABEL_RE = re.compile(r"GST(?:IN|\s*(?:No|Number|Reg\w*)\b\.?)?\s*[:#\-\u2013]?\s*([0-9A-Za-z][0-9A-Za-z \-]{14,24})", re.I)
+
+
+def _gst_checksum_ok(g: str) -> bool:
+    """The 15th character of a real GSTIN is a check digit, so look-alike numbers are rejected."""
+    total = 0
+    for i, ch in enumerate(g[:14]):
+        v = GST_CHARS.index(ch) * (1 if i % 2 == 0 else 2)
+        total += v // 36 + v % 36
+    return GST_CHARS[(36 - total % 36) % 36] == g[14]
+
+
 def _gstins(text: str) -> list:
+    found = list(GSTIN_RE.findall(text))
+    for m in GST_LABEL_RE.finditer(text):
+        cleaned = re.sub(r"[\s\-]", "", m.group(1)).upper()[:15]
+        if GSTIN_RE.fullmatch(cleaned):
+            found.append(cleaned)
     out = []
-    for g in GSTIN_RE.findall(text):
-        if 1 <= int(g[:2]) <= 38 and g not in out:  # first two digits = state code
+    for g in found:
+        if 1 <= int(g[:2]) <= 38 and _gst_checksum_ok(g) and g not in out:  # state code + check digit
             out.append(g)
     return out[:3]
 
@@ -433,6 +452,25 @@ def _extra_pages(html: str, base_url: str, limit: int = 2) -> list:
     return out[:limit]
 
 
+GST_PAGE_WORDS = ("terms", "privacy", "policy", "legal", "gst", "disclaimer", "refund")
+
+
+def _gst_page(html: str, base_url: str, skip: list):
+    """One more same-site page that often prints the GSTIN (terms, privacy, policy ...), used only when none was found."""
+    soup = BeautifulSoup(html, "html.parser")
+    host = urlparse(base_url).hostname
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.startswith(("#", "mailto:", "tel:", "javascript:")):
+            continue
+        target = urljoin(base_url, href).split("#")[0]
+        if urlparse(target).hostname != host or target == base_url or target in skip:
+            continue
+        if any(w in (a.get_text(" ") + " " + href).lower() for w in GST_PAGE_WORDS):
+            return target
+    return None
+
+
 def _extra_page(html: str, base_url: str):
     """The single best extra page (kept for older callers and tests)."""
     pages = _extra_pages(html, base_url, limit=1)
@@ -463,6 +501,15 @@ def scrape_seller(url: str, client: httpx.Client = None) -> dict:
                 continue  # extra pages are optional
             pages.append(extra_final)
             _merge(data, extract_profile(extra_html, extra_final))
+        if not data["gstins"]:  # last try: a terms / privacy / policy page often prints the GSTIN
+            more = _gst_page(html, final_url, pages)
+            if more:
+                try:
+                    more_final, more_html = fetch_page(more, client)
+                    pages.append(more_final)
+                    _merge(data, extract_profile(more_html, more_final))
+                except ScrapeError:
+                    pass
         data["pages_scraped"] = pages
         return data
     finally:

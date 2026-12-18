@@ -44,3 +44,23 @@ def test_random_number_is_not_an_address():
 def test_extract_profile_uses_text_address():
     html = "<html><body><p>Contact: House 149, Backside Gurudwara Sabha, Zirakpur, Mohali 140603</p></body></html>"
     assert "Zirakpur" in extract_profile(html, "https://x.test/")["address"]
+
+
+from app.scraper import _gst_page, _gstins  # noqa: E402
+
+
+def test_gstin_written_with_spaces_or_dashes_is_found():
+    assert _gstins("GSTIN: 06 CKXPM 8730 L 1Z9 | PAN") == ["06CKXPM8730L1Z9"]
+    assert _gstins("GST No. 24-AAGCV5682A-1ZF") == ["24AAGCV5682A1ZF"]
+    assert _gstins("gstin 33ABKFA0506E1Z4") == ["33ABKFA0506E1Z4"]
+
+
+def test_look_alike_gstin_with_wrong_check_digit_is_rejected():
+    assert _gstins("GSTIN 06CKXPM8730L1Z8") == []      # last character wrong
+    assert _gstins("Order ID 27ABCDE1234F1Z5 shipped") == []
+
+
+def test_terms_page_is_offered_for_gst_search():
+    html = '<a href="/products">Products</a><a href="/terms-and-conditions">Terms</a>'
+    assert _gst_page(html, "https://shop.test/", ["https://shop.test/"]) == "https://shop.test/terms-and-conditions"
+    assert _gst_page('<a href="https://other.test/terms">x</a>', "https://shop.test/", []) is None
