@@ -26,3 +26,21 @@ def test_real_contacts_still_found():
 def test_impossible_numbers_are_dropped():
     text = "Call 98220 11223 or +91 98220 1122 or +91 4567 8901"
     assert _phones(_soup(text), text) == ["+919822011223"]
+
+
+from app.scraper import _address_from_text, extract_profile  # noqa: E402
+
+
+def test_address_found_in_plain_text():
+    text = "Welcome to our shop. Address: Top Floor, SCO 74, Gillco Valley, Kharar, Mohali, Punjab 140301 Call us today"
+    assert _address_from_text(text).startswith("Top Floor, SCO 74")
+    assert "140301" in _address_from_text(text)
+
+
+def test_random_number_is_not_an_address():
+    assert _address_from_text("Order no 560001 shipped today. Thanks, team") == ""
+
+
+def test_extract_profile_uses_text_address():
+    html = "<html><body><p>Contact: House 149, Backside Gurudwara Sabha, Zirakpur, Mohali 140603</p></body></html>"
+    assert "Zirakpur" in extract_profile(html, "https://x.test/")["address"]

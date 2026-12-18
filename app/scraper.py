@@ -252,6 +252,28 @@ def _is_placeholder_phone(digits: str) -> bool:
     return digits.startswith(("123456", "012345")) or bool(re.search(r"(\d)\1{7,}", digits))
 
 
+PIN_RE = re.compile(r"\b[1-9]\d{2}\s?\d{3}\b")
+ADDRESS_LABEL_RE = re.compile(
+    r"(?:registered office|corporate office|head office|office address|our address|address|visit us)\s*[:\-]?\s*", re.I)
+
+
+def _address_from_text(text: str) -> str:
+    """Fallback when a site has no structured address: the text just before an Indian PIN code (6 digits).
+    Needs a few comma-separated parts so a random number is not taken for an address."""
+    flat = re.sub(r"\s+", " ", text)
+    for m in PIN_RE.finditer(flat):
+        window = flat[max(0, m.start() - 160): m.end()]
+        labels = list(ADDRESS_LABEL_RE.finditer(window))
+        if labels:
+            window = window[labels[-1].end():]
+        else:  # no label: start after the last sentence break or pipe
+            window = re.split(r"[.|•·]\s", window)[-1]
+        window = window.strip(" ,:-")
+        if window.count(",") >= 2 and len(window) >= 20 and re.search(r"[A-Za-z]{3}", window):
+            return window[:300]
+    return ""
+
+
 def _emails(soup, text: str) -> list:
     found = [unquote(a["href"][7:]).split("?")[0] for a in soup.select('a[href^="mailto:"]')]
     found += [_cf_decode(t["data-cfemail"]) for t in soup.select("[data-cfemail]")]
@@ -378,7 +400,8 @@ def extract_profile(html: str, base_url: str) -> dict:
         "website": _first_url(org.get("url"), base_url) or f"{parsed.scheme}://{parsed.netloc}",
         "logo_url": _first_url(org.get("logo"), base_url) or _first_url(meta(property="og:image"), base_url)
         or (_first_url(icon.get("href"), base_url) if icon else ""),
-        "address": _address_from(org.get("address")) or (_clean(address_tag.get_text(" "), 300) if address_tag else ""),
+        "address": _address_from(org.get("address")) or (_clean(address_tag.get_text(" "), 300) if address_tag else "")
+        or _address_from_text(text),
         "emails": emails[:10],
         "phones": _phones(soup, text, ld_phones),
         "gstins": _gstins(text),
