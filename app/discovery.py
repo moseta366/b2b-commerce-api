@@ -30,7 +30,10 @@ BLOCKED_DOMAINS = [
     "yelp.com", "mapquest.com", "glassdoor.com", "naukri.com", "indeed.com", "zaubacorp.com",
     "go4worldbusiness.com", "tradekey.com", "ec21.com", "ecplaza.net", "yellowpages.in", "asklaila.com",
     "mouthshut.com", "dial4trade.com", "lookingfor.in", "thomasnet.com", "globalsources.com",
+    "bulkvyapar.in",
 ]
+# This app looks for dealers in India: sites from other countries are skipped.
+FOREIGN_SUFFIXES = (".pk", ".ng", ".bd", ".lk", ".np", ".ae", ".sa", ".ke", ".za", ".gh", ".uk", ".us", ".au", ".ph", ".id")
 DEALER_WORDS = ("dealer", "distributor", "authorized", "authorised", "reseller", "wholesale",
                 "showroom", "supplier", "retailer", "stockist")
 STOPWORDS = set("""
@@ -49,7 +52,7 @@ def host_of(url: str) -> str:
 
 
 def is_blocked(host: str) -> bool:
-    return any(host == d or host.endswith("." + d) for d in BLOCKED_DOMAINS)
+    return host.endswith(FOREIGN_SUFFIXES) or any(host == d or host.endswith("." + d) for d in BLOCKED_DOMAINS)
 
 
 def infer_category(profile: dict) -> str:
@@ -78,6 +81,23 @@ def queries_needed(max_dealers: int) -> int:
 
 
 TOLL_FREE_PREFIXES = ("1800", "1860", "1900")
+MAX_PHONES = 4          # a real dealer shows a few numbers
+DIRECTORY_PHONE_COUNT = 7  # a page with this many numbers is a directory or blog, not a dealer
+
+# Short product names need help: "ac" must not match "account" or "access".
+SYNONYMS = {"ac": ("air condition", "air-condition", "hvac"), "acs": ("air condition", "hvac")}
+
+
+def mentions_category(text: str, category: str) -> bool:
+    """Whole-word match for short names (ac), prefix match for longer ones, plus a few synonyms."""
+    words = [w.rstrip("s") or w for w in re.findall(r"[a-z]{2,}", category.lower())]
+    for w in words:
+        pattern = (r"\b" + re.escape(w) + r"\b") if len(w) <= 3 else (r"\b" + re.escape(w))
+        if re.search(pattern, text):
+            return True
+        if any(syn in text for syn in SYNONYMS.get(w, ())):
+            return True
+    return not words
 
 
 def tidy_phones(phones: list) -> list:
@@ -89,23 +109,22 @@ def tidy_phones(phones: list) -> list:
             national = national[2:]
         if national.startswith(TOLL_FREE_PREFIXES):
             continue
+        if not p.startswith("+91"):  # this app looks for Indian dealers
+            continue
         kept.append((0 if (len(national) == 10 and national[0] in "6789") else 1, p))
-    return [p for _, p in sorted(kept, key=lambda x: x[0])]
+    return [p for _, p in sorted(kept, key=lambda x: x[0])][:MAX_PHONES]
 
 
 def is_dealer_page(profile: dict, snippet: str, category: str) -> bool:
     """A real dealer lead must mention the product AND a dealer-type word (dealer, distributor, supplier...)."""
     text = " ".join([profile.get("name", ""), profile.get("description", ""), snippet]).lower()
-    cat_words = [w.rstrip("s") or w for w in re.findall(r"[a-z]{2,}", category.lower())]
-    has_product = (not cat_words) or any(re.search(r"\b" + re.escape(w), text) for w in cat_words)
-    return has_product and any(word in text for word in DEALER_WORDS)
+    return mentions_category(text, category) and any(word in text for word in DEALER_WORDS)
 
 
 def score_lead(profile: dict, snippet: str, category: str) -> int:
     text = " ".join([profile.get("name", ""), profile.get("description", ""), snippet]).lower()
     score = 0
-    cat_words = [w.rstrip("s") or w for w in re.findall(r"[a-z]{2,}", category.lower())]
-    if cat_words and any(re.search(r"\b" + re.escape(w), text) for w in cat_words):
+    if mentions_category(text, category):
         score += 2
     if any(word in text for word in DEALER_WORDS):
         score += 2
@@ -174,6 +193,8 @@ def _pipeline(db, job: DiscoveryJob) -> None:
                 if saved >= job.max_dealers:
                     break
                 if not profile:
+                    continue
+                if len(profile["phones"]) >= DIRECTORY_PHONE_COUNT:
                     continue
                 profile["phones"] = tidy_phones(profile["phones"])
                 if not (profile["emails"] or profile["phones"]):
