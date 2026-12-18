@@ -218,6 +218,24 @@ def _cf_decode(hexstr: str) -> str:
         return ""
 
 
+# Sample / placeholder contacts that templates leave behind (info@yoursite.com, 1234567890 ...)
+PLACEHOLDER_EMAIL_DOMAINS = {
+    "yoursite.com", "yourdomain.com", "yourcompany.com", "yourwebsite.com", "domain.com",
+    "example.com", "example.org", "example.net", "email.com", "test.com", "sample.com", "mysite.com",
+}
+PLACEHOLDER_EMAIL_USERS = {"your", "yourname", "name", "username", "user", "email", "youremail", "test", "sample"}
+
+
+def _is_placeholder_email(e: str) -> bool:
+    user, _, domain = e.partition("@")
+    return domain in PLACEHOLDER_EMAIL_DOMAINS or user in PLACEHOLDER_EMAIL_USERS
+
+
+def _is_placeholder_phone(digits: str) -> bool:
+    """True for obvious dummy numbers: 1234567890, 1234567920, 0123456789, 0000000000, 9999999999."""
+    return digits.startswith(("123456", "012345")) or bool(re.search(r"(\d)\1{7,}", digits))
+
+
 def _emails(soup, text: str) -> list:
     found = [unquote(a["href"][7:]).split("?")[0] for a in soup.select('a[href^="mailto:"]')]
     found += [_cf_decode(t["data-cfemail"]) for t in soup.select("[data-cfemail]")]
@@ -226,7 +244,7 @@ def _emails(soup, text: str) -> list:
     out = []
     for e in found:
         e = e.strip().strip(".,;:").lower()
-        if EMAIL_RE.fullmatch(e) and not e.endswith(IMAGE_EXT) and e not in out:
+        if EMAIL_RE.fullmatch(e) and not e.endswith(IMAGE_EXT) and not _is_placeholder_email(e) and e not in out:
             out.append(e)
     return out[:10]
 
@@ -260,7 +278,7 @@ def _phones(soup, text: str, extra_raw=()) -> list:
             d = d[2:]
         elif len(d) == 11 and d.startswith("0"):
             d = d[1:]
-        if len(d) < 8 or len(d) > 15 or d in seen:
+        if len(d) < 8 or len(d) > 15 or d in seen or _is_placeholder_phone(d):
             continue
         seen.add(d)
         out.append("+91" + d if len(d) == 10 else ("+" + d if p.strip().startswith("+") else d))
@@ -333,7 +351,7 @@ def extract_profile(html: str, base_url: str) -> dict:
     parsed = urlparse(base_url)
     ld_emails, ld_phones = _ld_contacts(org)
     emails = _emails(soup, text)
-    emails += [e.lower() for e in ld_emails if e.lower() not in emails and EMAIL_RE.fullmatch(e.lower())]
+    emails += [e.lower() for e in ld_emails if e.lower() not in emails and EMAIL_RE.fullmatch(e.lower()) and not _is_placeholder_email(e.lower())]
 
     return {
         "name": _clean(org.get("name"), 200) or meta(property="og:site_name") or meta(property="og:title") or title,
