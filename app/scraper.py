@@ -231,6 +231,22 @@ def _is_placeholder_email(e: str) -> bool:
     return domain in PLACEHOLDER_EMAIL_DOMAINS or user in PLACEHOLDER_EMAIL_USERS
 
 
+try:  # Google's phone-number rules: rejects numbers that cannot exist (wrong length, bad prefix)
+    import phonenumbers
+except ImportError:  # the app still works without it, just without this extra check
+    phonenumbers = None
+
+
+def _is_valid_phone(number: str) -> bool:
+    """number looks like +919822011223 or an international +44... number."""
+    if phonenumbers is None:
+        return True
+    try:
+        return phonenumbers.is_valid_number(phonenumbers.parse(number, "IN"))
+    except phonenumbers.NumberParseException:
+        return False
+
+
 def _is_placeholder_phone(digits: str) -> bool:
     """True for obvious dummy numbers: 1234567890, 1234567920, 0123456789, 0000000000, 9999999999."""
     return digits.startswith(("123456", "012345")) or bool(re.search(r"(\d)\1{7,}", digits))
@@ -280,8 +296,11 @@ def _phones(soup, text: str, extra_raw=()) -> list:
             d = d[1:]
         if len(d) < 8 or len(d) > 15 or d in seen or _is_placeholder_phone(d):
             continue
+        shown = "+91" + d if len(d) == 10 else ("+" + d if p.strip().startswith("+") else d)
+        if not _is_valid_phone(shown if shown.startswith("+") else "+" + shown):
+            continue
         seen.add(d)
-        out.append("+91" + d if len(d) == 10 else ("+" + d if p.strip().startswith("+") else d))
+        out.append(shown)
     return out[:10]
 
 
