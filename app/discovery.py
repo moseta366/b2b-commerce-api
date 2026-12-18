@@ -28,6 +28,8 @@ BLOCKED_DOMAINS = [
     "facebook.com", "instagram.com", "linkedin.com", "youtube.com", "twitter.com", "x.com",
     "pinterest.com", "reddit.com", "quora.com", "wikipedia.org", "medium.com", "google.com",
     "yelp.com", "mapquest.com", "glassdoor.com", "naukri.com", "indeed.com", "zaubacorp.com",
+    "go4worldbusiness.com", "tradekey.com", "ec21.com", "ecplaza.net", "yellowpages.in", "asklaila.com",
+    "mouthshut.com", "dial4trade.com", "lookingfor.in", "thomasnet.com", "globalsources.com",
 ]
 DEALER_WORDS = ("dealer", "distributor", "authorized", "authorised", "reseller", "wholesale",
                 "showroom", "supplier", "retailer", "stockist")
@@ -73,6 +75,30 @@ def build_queries(category: str, location: str | None) -> list:
 def queries_needed(max_dealers: int) -> int:
     """More dealers wanted -> more search variations (each costs about 1 Tavily credit)."""
     return min(5, 2 + (max(max_dealers, 1) - 1) // 5)
+
+
+TOLL_FREE_PREFIXES = ("1800", "1860", "1900")
+
+
+def tidy_phones(phones: list) -> list:
+    """Drop toll-free / customer-care numbers and list mobile numbers first (they are the ones that get answered)."""
+    kept = []
+    for p in phones:
+        national = re.sub(r"\D", "", p)
+        if p.startswith("+91"):
+            national = national[2:]
+        if national.startswith(TOLL_FREE_PREFIXES):
+            continue
+        kept.append((0 if (len(national) == 10 and national[0] in "6789") else 1, p))
+    return [p for _, p in sorted(kept, key=lambda x: x[0])]
+
+
+def is_dealer_page(profile: dict, snippet: str, category: str) -> bool:
+    """A real dealer lead must mention the product AND a dealer-type word (dealer, distributor, supplier...)."""
+    text = " ".join([profile.get("name", ""), profile.get("description", ""), snippet]).lower()
+    cat_words = [w.rstrip("s") or w for w in re.findall(r"[a-z]{2,}", category.lower())]
+    has_product = (not cat_words) or any(re.search(r"\b" + re.escape(w), text) for w in cat_words)
+    return has_product and any(word in text for word in DEALER_WORDS)
 
 
 def score_lead(profile: dict, snippet: str, category: str) -> int:
@@ -147,7 +173,12 @@ def _pipeline(db, job: DiscoveryJob) -> None:
             for c, profile in pool.map(work, fresh[i : i + BATCH_SIZE]):
                 if saved >= job.max_dealers:
                     break
-                if not profile or not (profile["emails"] or profile["phones"]):
+                if not profile:
+                    continue
+                profile["phones"] = tidy_phones(profile["phones"])
+                if not (profile["emails"] or profile["phones"]):
+                    continue
+                if not is_dealer_page(profile, c["title"] + " " + c["snippet"], category):
                     continue
                 score = score_lead(profile, c["title"] + " " + c["snippet"], category)
                 if score < MIN_SCORE:
