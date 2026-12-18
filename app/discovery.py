@@ -11,6 +11,12 @@ from urllib.parse import urlparse
 
 from sqlalchemy import select
 
+try:
+    import phonenumbers
+    from phonenumbers import PhoneNumberType, geocoder
+except ImportError:  # optional; the checks below are skipped without it
+    phonenumbers = None
+
 from .database import SessionLocal
 from .models import DealerLead, DiscoveryJob, utcnow
 from .scraper import ScrapeError, scrape_seller
@@ -100,7 +106,57 @@ def mentions_category(text: str, category: str) -> bool:
     return not words
 
 
-def tidy_phones(phones: list) -> list:
+LOCATION_ALIASES = {
+    "hariyana": "haryana", "hariana": "haryana", "banglore": "bangalore", "bengalore": "bangalore",
+    "gurgaon": "gurugram", "bombay": "mumbai", "madras": "chennai", "calcutta": "kolkata",
+    "uttarpradesh": "uttar pradesh", "tamilnadu": "tamil nadu", "madhyapradesh": "madhya pradesh",
+}
+# GST state code (first 2 digits of a GSTIN) for places people search by.
+GST_STATE_CODE = {
+    "haryana": "06", "gurugram": "06", "faridabad": "06", "ambala": "06", "panipat": "06", "hisar": "06",
+    "delhi": "07", "new delhi": "07", "punjab": "03", "ludhiana": "03", "amritsar": "03", "mohali": "03",
+    "chandigarh": "04", "uttarakhand": "05", "dehradun": "05", "rajasthan": "08", "jaipur": "08",
+    "uttar pradesh": "09", "noida": "09", "ghaziabad": "09", "lucknow": "09", "kanpur": "09", "agra": "09",
+    "bihar": "10", "patna": "10", "west bengal": "19", "kolkata": "19", "odisha": "21", "madhya pradesh": "23",
+    "indore": "23", "bhopal": "23", "gujarat": "24", "ahmedabad": "24", "surat": "24", "vadodara": "24",
+    "rajkot": "24", "maharashtra": "27", "mumbai": "27", "pune": "27", "nagpur": "27", "nashik": "27",
+    "karnataka": "29", "bangalore": "29", "bengaluru": "29", "kerala": "32", "kochi": "32", "tamil nadu": "33",
+    "chennai": "33", "coimbatore": "33", "madurai": "33", "telangana": "36", "hyderabad": "36",
+    "andhra pradesh": "37", "visakhapatnam": "37", "vijayawada": "37",
+}
+
+
+def normalize_location(location: str | None) -> str | None:
+    if not location:
+        return location
+    return " ".join(LOCATION_ALIASES.get(w, w) for w in location.strip().lower().split())
+
+
+def gstin_state_matches(gstins: list, location: str | None) -> bool:
+    """False only when the searched place has a known state code and NONE of the GSTINs is from that state."""
+    code = GST_STATE_CODE.get((normalize_location(location) or "").strip())
+    return not code or not gstins or any(g[:2] == code for g in gstins)
+
+
+def _region_matches(number: str, context: str) -> bool:
+    """A landline's area (e.g. 080 = Bangalore) should fit the dealer's address. Mobiles carry no area."""
+    if phonenumbers is None or not context.strip():
+        return True
+    try:
+        parsed = phonenumbers.parse(number, "IN")
+        if phonenumbers.number_type(parsed) == PhoneNumberType.MOBILE:
+            return True
+        area = geocoder.description_for_number(parsed, "en")
+    except Exception:
+        return True
+    words = [w.strip().lower() for w in re.split(r"[,/]", area.replace("Local", "")) if w.strip()]
+    if not words or area.lower() == "india":
+        return True
+    context = context.lower().replace("bengaluru", "bangalore")
+    return any(w.replace("bengaluru", "bangalore") in context for w in words)
+
+
+def tidy_phones(phones: list, context: str = "") -> list:
     """Drop toll-free / customer-care numbers and list mobile numbers first (they are the ones that get answered)."""
     kept = []
     for p in phones:
@@ -110,6 +166,8 @@ def tidy_phones(phones: list) -> list:
         if national.startswith(TOLL_FREE_PREFIXES):
             continue
         if not p.startswith("+91"):  # this app looks for Indian dealers
+            continue
+        if not _region_matches(p, context):  # e.g. a Bangalore landline on an Ambala shop = routing number
             continue
         kept.append((0 if (len(national) == 10 and national[0] in "6789") else 1, p))
     return [p for _, p in sorted(kept, key=lambda x: x[0])][:MAX_PHONES]
@@ -197,9 +255,10 @@ def _pipeline(db, job: DiscoveryJob) -> None:
     job.category = category
     db.commit()
 
+    location = normalize_location(job.location)
     own_host = host_of(job.source_url)
     seen, candidates = set(), []
-    for query in build_queries(category, job.location)[: queries_needed(job.max_dealers)]:
+    for query in build_queries(category, location)[: queries_needed(job.max_dealers)]:
         for item in search_web(query, 20, BLOCKED_DOMAINS):
             host = host_of(item["url"])
             if not host or host in seen or is_blocked(host) or host == own_host or host.endswith("." + own_host):
@@ -240,12 +299,15 @@ def _pipeline(db, job: DiscoveryJob) -> None:
                     continue
                 if len(profile["phones"]) >= DIRECTORY_PHONE_COUNT:
                     continue
-                profile["phones"] = tidy_phones(profile["phones"])
+                where = " ".join([profile.get("address", ""), profile.get("name", ""), c["title"], c["snippet"], location or ""])
+                profile["phones"] = tidy_phones(profile["phones"], where)
                 if not profile["phones"]:  # the point is to call dealers: an Indian phone number is required
                     continue
                 if looks_foreign_or_unrelated(profile, c["title"] + " " + c["snippet"]):
                     continue
-                if not has_india_signal(profile, c["title"] + " " + c["snippet"], c["host"], job.location):
+                if not gstin_state_matches(profile.get("gstins", []), location):
+                    continue
+                if not has_india_signal(profile, c["title"] + " " + c["snippet"], c["host"], location):
                     continue
                 if not is_dealer_page(profile, c["title"] + " " + c["snippet"], category):
                     continue

@@ -89,3 +89,26 @@ def test_india_proof_is_accepted():
 def test_us_zip_address_is_foreign():
     perdomo = {"name": "Perdomo", "address": "Find a Store Near You 7715 NW 62nd St, MIAMI, FL 33166 Naples Store"}
     assert looks_foreign_or_unrelated(perdomo, "")
+
+
+from app.discovery import gstin_state_matches, normalize_location  # noqa: E402
+
+
+def test_misspelled_place_is_fixed():
+    assert normalize_location("Hariyana") == "haryana"
+    assert normalize_location("Banglore") == "bangalore"
+
+
+def test_gstin_state_must_fit_the_searched_state():
+    assert gstin_state_matches(["06CKXPM8730L1Z9"], "haryana")
+    assert not gstin_state_matches(["07ASHPG5618H1ZR"], "haryana")     # Delhi GSTIN in a Haryana search
+    assert gstin_state_matches([], "haryana")                          # no GSTIN: no judgement
+    assert gstin_state_matches(["07ASHPG5618H1ZR"], "some small town")  # unknown place: no judgement
+
+
+def test_landline_area_must_fit_the_address():
+    bangalore_line = ["+918047628569"]
+    assert tidy_phones(bangalore_line, "125 Shivaji Marg, Ambala Cantt, Haryana") == []
+    assert tidy_phones(bangalore_line, "MG Road, Bengaluru, Karnataka") == bangalore_line
+    assert tidy_phones(["+919822011223"], "Ambala") == ["+919822011223"]   # mobiles are never judged by area
+    assert tidy_phones(bangalore_line, "") == bangalore_line               # no address: cannot judge
