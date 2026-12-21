@@ -246,6 +246,7 @@ class DealerLeadOut(ORM):
     address: str
     score: int
     status: str
+    source_query: str = ""
     created_at: datetime
 
 

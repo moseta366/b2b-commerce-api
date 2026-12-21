@@ -20,7 +20,7 @@ from bs4 import BeautifulSoup
 BOT_NAME = "B2BCommerceBot"
 USER_AGENT = f"{BOT_NAME}/1.0"
 MAX_BYTES = 2_000_000
-TIMEOUT = 10.0
+TIMEOUT = 7.0
 MAX_REDIRECTS = 3
 ALLOWED_PORTS = {None, 80, 443}
 
@@ -119,18 +119,30 @@ def _fetch(url: str, allowed_types: tuple, client: httpx.Client):
 
 
 def allowed_by_robots(url: str, client: httpx.Client) -> bool:
+    """robots.txt is downloaded once per website and client (it used to be downloaded again for every page)."""
     p = urlparse(url)
-    try:
-        status, _, text = _fetch(f"{p.scheme}://{p.netloc}/robots.txt", ("text/",), client)
-    except ScrapeError:
-        return True  # the real fetch below will report any real problem
-    if status >= 500:
-        return False
-    if status >= 400:
-        return True  # no robots.txt
-    rp = RobotFileParser()
-    rp.parse(text.splitlines())
-    return rp.can_fetch(BOT_NAME, url)
+    cache = getattr(client, "_robots_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            client._robots_cache = cache
+        except AttributeError:
+            pass  # a client that cannot carry the cache: just fetch every time
+    rule = cache.get(p.netloc)
+    if rule is None:
+        try:
+            status, _, text = _fetch(f"{p.scheme}://{p.netloc}/robots.txt", ("text/",), client)
+        except ScrapeError:
+            return True  # the real fetch below will report any real problem
+        if status >= 500:
+            rule = False
+        elif status >= 400:
+            rule = True  # no robots.txt
+        else:
+            rule = RobotFileParser()
+            rule.parse(text.splitlines())
+        cache[p.netloc] = rule
+    return rule if isinstance(rule, bool) else rule.can_fetch(BOT_NAME, url)
 
 
 def fetch_page(url: str, client: httpx.Client):

@@ -160,3 +160,50 @@ def test_slow_site_stops_fetching_extra_pages_after_its_deadline(monkeypatch):
     calls.clear()
     scraper.scrape_seller("https://slow.test/", deadline=time.monotonic() + 60, gst_page=False)
     assert "https://slow.test/terms" not in calls and len(calls) >= 2
+
+
+def test_robots_txt_is_downloaded_once_per_website(monkeypatch):
+    from app import scraper
+
+    fetched = []
+
+    def fake_fetch(url, kinds, client):
+        fetched.append(url)
+        return 200, url, "User-agent: *\nDisallow: /private"
+
+    monkeypatch.setattr(scraper, "_fetch", fake_fetch)
+
+    class Client:  # a stand-in for the real HTTP client
+        pass
+
+    client = Client()
+    assert scraper.allowed_by_robots("https://shop.test/contact", client)
+    assert scraper.allowed_by_robots("https://shop.test/about", client)
+    assert not scraper.allowed_by_robots("https://shop.test/private/x", client)
+    assert fetched == ["https://shop.test/robots.txt"]            # one download for three pages
+
+
+def test_home_page_is_skipped_when_the_first_page_was_enough():
+    from app.discovery import _is_enough
+
+    assert _is_enough({"phones": ["+919822011223"], "address": "Surat", "gstins": []})
+    assert _is_enough({"phones": ["+919822011223"], "address": "", "gstins": ["24AYLPK9311M1Z2"]})
+    assert not _is_enough({"phones": [], "address": "Surat", "gstins": []})
+    assert not _is_enough({"phones": ["+919822011223"], "address": "", "gstins": []})
+
+
+def test_supplier_or_trader_shop_is_accepted_but_not_a_factory():
+    shop = {"name": "Shree Traders", "description": "Supplier of split AC and window AC in Surat"}
+    assert is_dealer_page(shop, "", "ac")
+    sales = {"name": "Cool Point", "description": "AC sales and service in Surat"}
+    assert is_dealer_page(sales, "", "ac")
+    factory = {"name": "Polar Industries", "description": "Manufacturer and supplier of AC units"}
+    assert not is_dealer_page(factory, "", "ac")
+    exporter = {"name": "World Mart Export", "description": "Leading supplier and exporter of ac"}
+    assert not is_dealer_page(exporter, "", "ac")
+
+
+def test_lead_output_shows_which_search_found_it():
+    from app.schemas import DealerLeadOut
+
+    assert "source_query" in DealerLeadOut.model_fields

@@ -7,6 +7,7 @@ import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from urllib.parse import urlparse
 
 from sqlalchemy import select
@@ -19,14 +20,14 @@ except ImportError:  # optional; the checks below are skipped without it
 
 from .database import SessionLocal
 from .models import DealerLead, DiscoveryJob, utcnow
-from .scraper import ScrapeError, scrape_seller
+from .scraper import ScrapeError, new_client, scrape_seller
 from .search import SearchError, search_web
 
 MIN_SCORE = 3
 SCAN_FACTOR = 4          # look at up to 4x the requested number of sites
 BATCH_SIZE = 8           # sites scraped per round
-TIME_BUDGET_SECONDS = 120  # stop starting new rounds after this long
-SITE_BUDGET_SECONDS = 25   # one website gets at most this long for its extra pages
+TIME_BUDGET_SECONDS = 90   # stop waiting for more websites after this long
+SITE_BUDGET_SECONDS = 20   # one website gets at most this long for its extra pages
 
 # Marketplaces, directories, social and news sites: they block bots or are not dealers' own sites.
 BLOCKED_DOMAINS = [
@@ -37,7 +38,10 @@ BLOCKED_DOMAINS = [
     "yelp.com", "mapquest.com", "glassdoor.com", "naukri.com", "indeed.com", "zaubacorp.com",
     "go4worldbusiness.com", "tradekey.com", "ec21.com", "ecplaza.net", "yellowpages.in", "asklaila.com",
     "mouthshut.com", "dial4trade.com", "lookingfor.in", "thomasnet.com", "globalsources.com",
-    "bulkvyapar.in",
+    "bulkvyapar.in", "starleads.in", "tofler.in", "kompass.com", "tuugo.in", "indiabizclub.com",
+    "yellowpages.com", "business-standard.com", "economictimes.indiatimes.com", "trustpilot.com",
+    "99acres.com", "magicbricks.com", "urbancompany.com", "quikr.com", "clickindia.com",
+    "wikimapia.org", "scribd.com", "slideshare.net", "pdfcoffee.com", "alibaba.com",
 ]
 # This app looks for dealers in India: sites from other countries are skipped.
 FOREIGN_SUFFIXES = (".pk", ".ng", ".bd", ".lk", ".np", ".ae", ".sa", ".ke", ".za", ".gh", ".uk", ".us", ".au", ".ph", ".id")
@@ -179,6 +183,10 @@ def tidy_phones(phones: list, context: str = "") -> list:
 
 
 STRONG_DEALER_WORDS = ("dealer", "distributor", "authorized", "authorised", "reseller", "showroom", "stockist", "retailer")
+# Words many Indian shops use instead of "dealer". Accepted only when the page does not look like a factory or exporter.
+WEAK_DEALER_WORDS = ("supplier", "trader", "traders", "trading", "wholesale", "wholesaler", "seller", "sales and service",
+                     "sales & service", "sales service", "service centre", "service center", "authorized service")
+MAKER_WORDS = re.compile(r"manufactur|exporter|export house|oem|factory", re.I)
 FOREIGN_WORDS = re.compile(
     r"\b(usa|u\.s\.a?|united states|america|uk|united kingdom|england|canada|australia|dubai|uae|china|"
     r"pakistan|nigeria|singapore|malaysia|new york|texas|california|arizona|florida|phoenix|los angeles|"
@@ -227,7 +235,11 @@ def looks_foreign_or_unrelated(profile: dict, snippet: str) -> bool:
 def is_dealer_page(profile: dict, snippet: str, category: str) -> bool:
     """A real dealer lead must mention the product AND a dealer-type word (dealer, distributor, supplier...)."""
     text = " ".join([profile.get("name", ""), profile.get("description", ""), snippet]).lower()
-    return mentions_category(text, category) and any(word in text for word in STRONG_DEALER_WORDS)
+    if not mentions_category(text, category):
+        return False
+    if any(word in text for word in STRONG_DEALER_WORDS):
+        return True
+    return any(word in text for word in WEAK_DEALER_WORDS) and not MAKER_WORDS.search(text)
 
 
 def score_lead(profile: dict, snippet: str, category: str) -> int:
@@ -240,6 +252,11 @@ def score_lead(profile: dict, snippet: str, category: str) -> int:
     score += 1 if profile.get("emails") else 0
     score += 1 if profile.get("phones") else 0
     return score
+
+
+def _is_enough(profile: dict) -> bool:
+    """The first page already gave a phone and an address or GSTIN: no need to read the home page as well."""
+    return bool(profile.get("phones")) and bool(profile.get("address") or profile.get("gstins"))
 
 
 def merge_profiles(base: dict, extra: dict) -> None:
@@ -265,8 +282,11 @@ def _pipeline(db, job: DiscoveryJob) -> None:
     location = normalize_location(job.location)
     own_host = host_of(job.source_url)
     seen, candidates = set(), []
-    for query in build_queries(category, location)[: queries_needed(job.max_dealers)]:
-        for item in search_web(query, 20, BLOCKED_DOMAINS):
+    queries = build_queries(category, location)[: queries_needed(job.max_dealers)]
+    with ThreadPoolExecutor(max_workers=len(queries)) as qpool:  # the searches run side by side, results stay in order
+        found_by_query = list(qpool.map(lambda q: (q, search_web(q, 20, BLOCKED_DOMAINS)), queries))
+    for query, results in found_by_query:
+        for item in results:
             host = host_of(item["url"])
             if not host or host in seen or is_blocked(host) or host == own_host or host.endswith("." + own_host):
                 continue
@@ -283,69 +303,81 @@ def _pipeline(db, job: DiscoveryJob) -> None:
         origin = f"{parts.scheme}://{parts.netloc}/"
         profile = None
         deadline = time.monotonic() + SITE_BUDGET_SECONDS
-        for page in dict.fromkeys([c["url"], origin]):  # the listing page itself often holds the phone number
-            if profile is not None and time.monotonic() > deadline:
-                break
-            try:
-                found = scrape_seller(page, deadline=deadline, gst_page=(page == origin))
-            except ScrapeError:
-                continue
-            if profile is None:
-                profile = found
-            else:
-                merge_profiles(profile, found)
+        client = new_client()  # one client for the whole site, so robots.txt is downloaded once
+        try:
+            for page in dict.fromkeys([c["url"], origin]):  # the listing page itself often holds the phone number
+                if profile is not None and (time.monotonic() > deadline or _is_enough(profile)):
+                    break
+                try:
+                    found = scrape_seller(page, client=client, deadline=deadline, gst_page=(page == origin))
+                except ScrapeError:
+                    continue
+                if profile is None:
+                    profile = found
+                else:
+                    merge_profiles(profile, found)
+        finally:
+            client.close()
         return c, profile
 
     saved = 0
     why = Counter()  # why sites were left out, shown to the user when fewer dealers than asked were found
     started = time.monotonic()
-    with ThreadPoolExecutor(max_workers=BATCH_SIZE) as pool:
-        for i in range(0, len(fresh), BATCH_SIZE):
-            if saved >= job.max_dealers or time.monotonic() - started > TIME_BUDGET_SECONDS:
+    pool = ThreadPoolExecutor(max_workers=BATCH_SIZE)
+    futures = [pool.submit(work, c) for c in fresh]  # all sites are read side by side; results are used in search order
+    try:
+        for future in futures:
+            if saved >= job.max_dealers:
                 break
-            for c, profile in pool.map(work, fresh[i : i + BATCH_SIZE]):
-                if saved >= job.max_dealers:
-                    break
-                why["looked at"] += 1
-                if not profile:
-                    why["page could not be read"] += 1
-                    continue
-                if len(profile["phones"]) >= DIRECTORY_PHONE_COUNT:
-                    why["directory or blog (too many numbers)"] += 1
-                    continue
-                where = " ".join([profile.get("address", ""), profile.get("name", ""), c["title"], c["snippet"], location or ""])
-                profile["phones"] = tidy_phones(profile["phones"], where)
-                if not profile["phones"]:  # the point is to call dealers: an Indian phone number is required
-                    why["no usable Indian phone number"] += 1
-                    continue
-                if looks_foreign_or_unrelated(profile, c["title"] + " " + c["snippet"]):
-                    why["foreign or not a dealer business"] += 1
-                    continue
-                if not gstin_state_matches(profile.get("gstins", []), location):
-                    why["GSTIN from another state"] += 1
-                    continue
-                if not has_india_signal(profile, c["title"] + " " + c["snippet"], c["host"], location):
-                    why["no proof it is in India"] += 1
-                    continue
-                if not is_dealer_page(profile, c["title"] + " " + c["snippet"], category):
-                    why["does not say dealer / product"] += 1
-                    continue
-                score = score_lead(profile, c["title"] + " " + c["snippet"], category)
-                if score < MIN_SCORE:
-                    why["score too low"] += 1
-                    continue
-                db.add(DealerLead(
-                    company_id=job.company_id, job_id=job.id,
-                    name=(profile["name"] or c["title"] or c["host"])[:200],
-                    website=profile["website"], domain=c["host"],
-                    emails=profile["emails"], phones=profile["phones"], gstins=profile["gstins"],
-                    address=profile["address"], score=score, source_query=c["query"],
-                ))
-                saved += 1
+            left = TIME_BUDGET_SECONDS - (time.monotonic() - started)
+            try:
+                c, profile = future.result(timeout=max(left, 0.01))
+            except FutureTimeout:
+                break  # out of time: keep what is saved
+            except Exception:
+                continue
+            why["looked at"] += 1
+            if not profile:
+                why["page could not be read"] += 1
+                continue
+            if len(profile["phones"]) >= DIRECTORY_PHONE_COUNT:
+                why["directory or blog (too many numbers)"] += 1
+                continue
+            where = " ".join([profile.get("address", ""), profile.get("name", ""), c["title"], c["snippet"], location or ""])
+            profile["phones"] = tidy_phones(profile["phones"], where)
+            if not profile["phones"]:  # the point is to call dealers: an Indian phone number is required
+                why["no usable Indian phone number"] += 1
+                continue
+            if looks_foreign_or_unrelated(profile, c["title"] + " " + c["snippet"]):
+                why["foreign or not a dealer business"] += 1
+                continue
+            if not gstin_state_matches(profile.get("gstins", []), location):
+                why["GSTIN from another state"] += 1
+                continue
+            if not has_india_signal(profile, c["title"] + " " + c["snippet"], c["host"], location):
+                why["no proof it is in India"] += 1
+                continue
+            if not is_dealer_page(profile, c["title"] + " " + c["snippet"], category):
+                why["does not say dealer / product"] += 1
+                continue
+            score = score_lead(profile, c["title"] + " " + c["snippet"], category)
+            if score < MIN_SCORE:
+                why["score too low"] += 1
+                continue
+            db.add(DealerLead(
+                company_id=job.company_id, job_id=job.id,
+                name=(profile["name"] or c["title"] or c["host"])[:200],
+                website=profile["website"], domain=c["host"],
+                emails=profile["emails"], phones=profile["phones"], gstins=profile["gstins"],
+                address=profile["address"], score=score, source_query=c["query"],
+            ))
+            saved += 1
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)  # do not wait for sites still being read
     job.found = saved
     if saved < job.max_dealers:
         parts = [f"{n} {reason}" for reason, n in why.most_common() if reason != "looked at"]
-        job.error = (f"Looked at {len(fresh)} new websites out of {len(candidates)} found by the search"
+        job.error = (f"Looked at {why['looked at']} new websites out of {len(candidates)} found by the search"
                      + (f" ({len(candidates) - len(fresh)} already saved earlier). " if len(candidates) > len(fresh) else ". ")
                      + ("Left out: " + "; ".join(parts) + "." if parts else ""))[:1000]
 
