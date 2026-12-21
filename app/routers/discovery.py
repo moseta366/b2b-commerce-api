@@ -3,17 +3,19 @@ import io
 from datetime import timedelta
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..database import get_db
 from ..deps import get_company, get_current_user
-from ..discovery import run_discovery
+from ..discovery import normalize_location, run_discovery
 from ..models import Company, DealerLead, DiscoveryJob, User, utcnow
 from ..schemas import DealerLeadOut, DiscoveryJobOut, DiscoveryRequest, LeadStatusUpdate
 
 router = APIRouter(tags=["Dealer discovery"])
+
+STUCK_AFTER_MINUTES = 6  # a normal search ends within about 2 minutes
 
 
 @router.post("/dealer-discovery", response_model=DiscoveryJobOut, status_code=status.HTTP_202_ACCEPTED)
@@ -51,13 +53,36 @@ def get_job(job_id: int, company: Company = Depends(get_company), db: Session = 
     job = db.get(DiscoveryJob, job_id)
     if not job or job.company_id != company.id:
         raise HTTPException(404, "Job not found")
+    # A search that is still "running" long after it should have stopped (server restart, crash) is closed.
+    if job.status in ("queued", "running") and utcnow() - job.created_at > timedelta(minutes=STUCK_AFTER_MINUTES):
+        job.status = "failed"
+        job.error = "This search took too long and was stopped. Please search again."
+        job.finished_at = utcnow()
+        db.commit()
+        db.refresh(job)
     return job
 
 
-def _lead_query(company_id, job_id, status_, min_score):
+def _same_search_job_ids(db, company_id, job_id):
+    """Earlier searches of this company for the same product and place (their uncalled dealers are shown again)."""
+    job = db.get(DiscoveryJob, job_id) if job_id else None
+    if not job or job.company_id != company_id:
+        return []
+    def key(j):
+        return ((j.category or "").strip().lower(), (normalize_location((j.location or "").strip()) or "").lower())
+    mine = key(job)
+    others = db.scalars(select(DiscoveryJob).where(DiscoveryJob.company_id == company_id, DiscoveryJob.id != job.id))
+    return [j.id for j in others if key(j) == mine]
+
+
+def _lead_query(company_id, job_id, status_, min_score, earlier_job_ids=()):
     stmt = select(DealerLead).where(DealerLead.company_id == company_id, DealerLead.score >= min_score)
     if job_id:
-        stmt = stmt.where(DealerLead.job_id == job_id)
+        # This search's dealers, plus dealers from earlier same searches that still have no call result.
+        own = DealerLead.job_id == job_id
+        if earlier_job_ids:
+            own = or_(own, and_(DealerLead.job_id.in_(list(earlier_job_ids)), DealerLead.status == "new"))
+        stmt = stmt.where(own)
     if status_:
         stmt = stmt.where(DealerLead.status == status_)
     return stmt.order_by(DealerLead.score.desc(), DealerLead.id.desc())
@@ -69,11 +94,12 @@ def list_leads(
     status_: str | None = Query(None, alias="status"),
     min_score: int = 0,
     skip: int = 0,
-    limit: int = Query(50, le=200),
+    limit: int = Query(200, le=200),
     company: Company = Depends(get_company),
     db: Session = Depends(get_db),
 ):
-    return db.scalars(_lead_query(company.id, job_id, status_, min_score).offset(skip).limit(limit)).all()
+    earlier = _same_search_job_ids(db, company.id, job_id)
+    return db.scalars(_lead_query(company.id, job_id, status_, min_score, earlier).offset(skip).limit(limit)).all()
 
 
 def _csv_safe(value) -> str:
@@ -92,7 +118,8 @@ def export_leads(
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(["name", "website", "emails", "phones", "gstins", "address", "score", "status"])
-    for lead in db.scalars(_lead_query(company.id, job_id, status_, min_score)).all():
+    earlier = _same_search_job_ids(db, company.id, job_id)
+    for lead in db.scalars(_lead_query(company.id, job_id, status_, min_score, earlier)).all():
         writer.writerow([_csv_safe(x) for x in (
             lead.name, lead.website, "; ".join(lead.emails), "; ".join(lead.phones),
             "; ".join(lead.gstins), lead.address, lead.score, lead.status)])

@@ -394,7 +394,7 @@ def _pipeline(db, job: DiscoveryJob) -> None:
     if saved < job.max_dealers:
         parts = [f"{n} {reason}" for reason, n in why.most_common() if reason != "looked at"]
         job.error = (f"Looked at {why['looked at']} new websites out of {len(candidates)} found by the search"
-                     + (f" ({len(candidates) - len(fresh)} already saved earlier). " if len(candidates) > len(fresh) else ". ")
+                     + (f" ({len(candidates) - len(fresh)} already saved earlier; those without a call result are listed again below). " if len(candidates) > len(fresh) else ". ")
                      + ("Left out: " + "; ".join(parts) + "." if parts else ""))[:1000]
 
 

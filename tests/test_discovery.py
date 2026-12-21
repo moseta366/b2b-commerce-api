@@ -101,6 +101,10 @@ def test_discovery_flow(monkeypatch):
         r2 = c.post(f"{API}/dealer-discovery", headers=h, json=body)
         assert c.get(f"{API}/dealer-discovery/{r2.json()['id']}", headers=h).json()["found"] == 0
         assert len(c.get(f"{API}/dealer-leads", headers=h).json()) == 2
+        # ...but the earlier dealers with no call result are listed again in the new search
+        again = c.get(f"{API}/dealer-leads", headers=h, params={"job_id": r2.json()["id"]}).json()
+        assert sorted(x["domain"] for x in again) == ["coolair.test", "formula.test"]
+        assert all(x["job_id"] == job_id for x in again)  # they belong to the first search
 
         # update status, filter, export (formula-looking cells are neutralised)
         assert c.patch(f"{API}/dealer-leads/{cool['id']}", headers=h, json={"status": "contacted"}).json()["status"] == "contacted"
@@ -108,6 +112,9 @@ def test_discovery_flow(monkeypatch):
         for ok in ("called", "interested", "not_interested", "not_reachable", "wrong_number"):
             assert c.patch(f"{API}/dealer-leads/{cool['id']}", headers=h, json={"status": ok}).json()["status"] == ok
         c.patch(f"{API}/dealer-leads/{cool['id']}", headers=h, json={"status": "contacted"})
+        # once a call result is filled, that dealer is no longer repeated in a later search
+        later = c.get(f"{API}/dealer-leads", headers=h, params={"job_id": r2.json()["id"]}).json()
+        assert [x["domain"] for x in later] == ["formula.test"]
         assert len(c.get(f"{API}/dealer-leads", headers=h, params={"status": "contacted"}).json()) == 1
         csv_text = c.get(f"{API}/dealer-leads/export.csv", headers=h).text
         assert "sales@coolair.test" in csv_text and "'=HYPERLINK" in csv_text and ",=HYPERLINK" not in csv_text
@@ -162,3 +169,23 @@ def test_more_dealers_wanted_means_more_search_queries():
     assert discovery.queries_needed(10) == 3
     assert discovery.queries_needed(20) == 5
     assert len(discovery.build_queries("ac", "Pune")) >= 5
+
+
+def test_stuck_search_is_closed(monkeypatch):
+    from datetime import timedelta
+    from app.database import SessionLocal
+    from app.models import DiscoveryJob, utcnow
+
+    monkeypatch.setattr(discovery, "scrape_seller", fake_scrape)
+    monkeypatch.setattr(discovery, "search_web", lambda q, n, ex: SEARCH_RESULTS)
+    monkeypatch.setattr(settings, "tavily_api_key", "tvly-test")
+    with TestClient(app) as c:
+        h = register(c, "stuck@x.com")
+        job_id = c.post(f"{API}/dealer-discovery", headers=h, json={"url": "https://moseta.test", "location": "Pune"}).json()["id"]
+        with SessionLocal() as db:
+            job = db.get(DiscoveryJob, job_id)
+            job.status = "running"
+            job.created_at = utcnow() - timedelta(minutes=30)
+            db.commit()
+        out = c.get(f"{API}/dealer-discovery/{job_id}", headers=h).json()
+        assert out["status"] == "failed" and "too long" in out["error"]
