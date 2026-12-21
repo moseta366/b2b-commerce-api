@@ -30,7 +30,7 @@ SEARCH_RESULTS = [
 ]
 
 
-def fake_scrape(url):
+def fake_scrape(url, **_):
     if "moseta.test" in url:
         return dict(BRAND)
     if "coolair.test" in url:
@@ -105,6 +105,9 @@ def test_discovery_flow(monkeypatch):
         # update status, filter, export (formula-looking cells are neutralised)
         assert c.patch(f"{API}/dealer-leads/{cool['id']}", headers=h, json={"status": "contacted"}).json()["status"] == "contacted"
         assert c.patch(f"{API}/dealer-leads/{cool['id']}", headers=h, json={"status": "bogus"}).status_code == 422
+        for ok in ("called", "interested", "not_interested", "not_reachable", "wrong_number"):
+            assert c.patch(f"{API}/dealer-leads/{cool['id']}", headers=h, json={"status": ok}).json()["status"] == ok
+        c.patch(f"{API}/dealer-leads/{cool['id']}", headers=h, json={"status": "contacted"})
         assert len(c.get(f"{API}/dealer-leads", headers=h, params={"status": "contacted"}).json()) == 1
         csv_text = c.get(f"{API}/dealer-leads/export.csv", headers=h).text
         assert "sales@coolair.test" in csv_text and "'=HYPERLINK" in csv_text and ",=HYPERLINK" not in csv_text
@@ -121,7 +124,7 @@ def test_discovery_flow(monkeypatch):
 
 def test_job_fails_cleanly(monkeypatch):
     monkeypatch.setattr(settings, "tavily_api_key", "tvly-test")
-    monkeypatch.setattr(discovery, "scrape_seller", lambda url: (_ for _ in ()).throw(ScrapeError("Could not reach the website", 502)))
+    monkeypatch.setattr(discovery, "scrape_seller", lambda url, **_: (_ for _ in ()).throw(ScrapeError("Could not reach the website", 502)))
     with TestClient(app) as c:
         h = register(c, "fail@x.com")
         r = c.post(f"{API}/dealer-discovery", headers=h, json={"url": "https://down.test"})
@@ -134,7 +137,7 @@ def test_keeps_scanning_until_enough_dealers_are_saved(monkeypatch):
     results = [{"title": f"Site {i}", "url": f"https://site{i}.test/", "snippet": "air conditioner dealer"}
                for i in range(12)]
 
-    def scrape(url):
+    def scrape(url, **_):
         if "moseta.test" in url:
             return dict(BRAND)
         i = int(url.split("site")[1].split(".")[0])

@@ -64,3 +64,24 @@ def test_terms_page_is_offered_for_gst_search():
     html = '<a href="/products">Products</a><a href="/terms-and-conditions">Terms</a>'
     assert _gst_page(html, "https://shop.test/", ["https://shop.test/"]) == "https://shop.test/terms-and-conditions"
     assert _gst_page('<a href="https://other.test/terms">x</a>', "https://shop.test/", []) is None
+
+
+def test_sample_emails_from_templates_are_dropped():
+    html = "anna@company.com info@startup.io j.doe@oldco.net sales@realshop.in"
+    assert _emails(_soup(html), html) == ["sales@realshop.in"]
+
+
+from app.scraper import _own_emails  # noqa: E402
+
+
+def test_text_numbers_used_only_when_site_marks_none():
+    marked = '<a href="tel:+919822011223">Call</a> Branch: 98220 99999'
+    assert _phones(_soup(marked), marked) == ["+919822011223"]
+    plain = "Call us on 98220 11223"
+    assert _phones(_soup(plain), plain) == ["+919822011223"]
+
+
+def test_other_companies_emails_are_dropped():
+    emails = ["info@coolshop.in", "partner@othercorp.com", "owner@gmail.com"]
+    assert _own_emails(emails, "https://www.coolshop.in/") == ["info@coolshop.in", "owner@gmail.com"]
+    assert _own_emails(["x@othercorp.com"], "https://coolshop.in/") == ["x@othercorp.com"]  # nothing own: keep it

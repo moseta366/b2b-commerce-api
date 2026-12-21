@@ -25,7 +25,8 @@ from .search import SearchError, search_web
 MIN_SCORE = 3
 SCAN_FACTOR = 4          # look at up to 4x the requested number of sites
 BATCH_SIZE = 8           # sites scraped per round
-TIME_BUDGET_SECONDS = 150  # stop starting new rounds after this long
+TIME_BUDGET_SECONDS = 120  # stop starting new rounds after this long
+SITE_BUDGET_SECONDS = 25   # one website gets at most this long for its extra pages
 
 # Marketplaces, directories, social and news sites: they block bots or are not dealers' own sites.
 BLOCKED_DOMAINS = [
@@ -110,12 +111,16 @@ LOCATION_ALIASES = {
     "hariyana": "haryana", "hariana": "haryana", "banglore": "bangalore", "bengalore": "bangalore",
     "gurgaon": "gurugram", "bombay": "mumbai", "madras": "chennai", "calcutta": "kolkata",
     "uttarpradesh": "uttar pradesh", "tamilnadu": "tamil nadu", "madhyapradesh": "madhya pradesh",
+    "uttrakhand": "uttarakhand", "utrakhand": "uttarakhand", "uttaranchal": "uttarakhand", "uttarakand": "uttarakhand",
+    "gujrat": "gujarat", "rajsthan": "rajasthan", "maharastra": "maharashtra", "kerela": "kerala", "orissa": "odisha",
+    "panjab": "punjab", "tamilnadu": "tamil nadu",
 }
 # GST state code (first 2 digits of a GSTIN) for places people search by.
 GST_STATE_CODE = {
     "haryana": "06", "gurugram": "06", "faridabad": "06", "ambala": "06", "panipat": "06", "hisar": "06",
     "delhi": "07", "new delhi": "07", "punjab": "03", "ludhiana": "03", "amritsar": "03", "mohali": "03",
-    "chandigarh": "04", "uttarakhand": "05", "dehradun": "05", "rajasthan": "08", "jaipur": "08",
+    "chandigarh": "04", "uttarakhand": "05", "dehradun": "05", "haridwar": "05", "rishikesh": "05", "roorkee": "05",
+    "haldwani": "05", "rudrapur": "05", "rajasthan": "08", "jaipur": "08",
     "uttar pradesh": "09", "noida": "09", "ghaziabad": "09", "lucknow": "09", "kanpur": "09", "agra": "09",
     "bihar": "10", "patna": "10", "west bengal": "19", "kolkata": "19", "odisha": "21", "madhya pradesh": "23",
     "indore": "23", "bhopal": "23", "gujarat": "24", "ahmedabad": "24", "surat": "24", "vadodara": "24",
@@ -184,13 +189,15 @@ INDIA_PLACES = (
     "surat", "jaipur", "lucknow", "kanpur", "nagpur", "indore", "bhopal", "patna", "chandigarh", "mohali",
     "gurgaon", "gurugram", "noida", "ghaziabad", "faridabad", "ludhiana", "amritsar", "vadodara", "rajkot",
     "coimbatore", "kochi", "cochin", "thiruvananthapuram", "visakhapatnam", "bhubaneswar", "ranchi", "raipur",
-    "guwahati", "dehradun", "agra", "varanasi", "meerut", "nashik", "thane", "madurai", "vijayawada",
+    "guwahati", "dehradun", "haridwar", "rishikesh", "roorkee", "haldwani", "rudrapur", "kashipur", "agra", "varanasi", "meerut", "nashik", "thane", "madurai", "vijayawada",
     "maharashtra", "gujarat", "rajasthan", "punjab", "haryana", "uttar pradesh", "madhya pradesh", "bihar",
     "karnataka", "tamil nadu", "telangana", "andhra pradesh", "kerala", "odisha", "west bengal", "jharkhand",
     "chhattisgarh", "uttarakhand", "assam", "himachal", "goa",
 )
 INDIA_PIN_RE = re.compile(r"\b[1-9]\d{5}\b")
-NOT_A_DEALER = re.compile(r"market research|research report|consulting|stock exchange|\bblog\b|news", re.I)
+NOT_A_DEALER = re.compile(
+    r"market research|research report|consulting|stock exchange|\bblog\b|news|lead generation|b2b contact|"
+    r"contact database|email finder|sales intelligence|prospecting|\bcrm\b|saas", re.I)
 
 
 def has_india_signal(profile: dict, snippet: str, host: str, location: str | None) -> bool:
@@ -203,7 +210,7 @@ def has_india_signal(profile: dict, snippet: str, host: str, location: str | Non
     address = profile.get("address", "") or ""
     if re.search(r",\s*IN\s*$", address.strip()) or INDIA_PIN_RE.search(address):
         return True
-    text = " ".join([profile.get("name", ""), profile.get("description", ""), address, snippet, location or ""]).lower()
+    text = " ".join([profile.get("name", ""), profile.get("description", ""), address, snippet]).lower()
     return any(re.search(r"\b" + re.escape(place) + r"\b", text) for place in INDIA_PLACES)
 
 
@@ -275,9 +282,12 @@ def _pipeline(db, job: DiscoveryJob) -> None:
         parts = urlparse(c["url"])
         origin = f"{parts.scheme}://{parts.netloc}/"
         profile = None
+        deadline = time.monotonic() + SITE_BUDGET_SECONDS
         for page in dict.fromkeys([c["url"], origin]):  # the listing page itself often holds the phone number
+            if profile is not None and time.monotonic() > deadline:
+                break
             try:
-                found = scrape_seller(page)
+                found = scrape_seller(page, deadline=deadline, gst_page=(page == origin))
             except ScrapeError:
                 continue
             if profile is None:
@@ -287,32 +297,42 @@ def _pipeline(db, job: DiscoveryJob) -> None:
         return c, profile
 
     saved = 0
+    why = Counter()  # why sites were left out, shown to the user when fewer dealers than asked were found
     started = time.monotonic()
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=BATCH_SIZE) as pool:
         for i in range(0, len(fresh), BATCH_SIZE):
             if saved >= job.max_dealers or time.monotonic() - started > TIME_BUDGET_SECONDS:
                 break
             for c, profile in pool.map(work, fresh[i : i + BATCH_SIZE]):
                 if saved >= job.max_dealers:
                     break
+                why["looked at"] += 1
                 if not profile:
+                    why["page could not be read"] += 1
                     continue
                 if len(profile["phones"]) >= DIRECTORY_PHONE_COUNT:
+                    why["directory or blog (too many numbers)"] += 1
                     continue
                 where = " ".join([profile.get("address", ""), profile.get("name", ""), c["title"], c["snippet"], location or ""])
                 profile["phones"] = tidy_phones(profile["phones"], where)
                 if not profile["phones"]:  # the point is to call dealers: an Indian phone number is required
+                    why["no usable Indian phone number"] += 1
                     continue
                 if looks_foreign_or_unrelated(profile, c["title"] + " " + c["snippet"]):
+                    why["foreign or not a dealer business"] += 1
                     continue
                 if not gstin_state_matches(profile.get("gstins", []), location):
+                    why["GSTIN from another state"] += 1
                     continue
                 if not has_india_signal(profile, c["title"] + " " + c["snippet"], c["host"], location):
+                    why["no proof it is in India"] += 1
                     continue
                 if not is_dealer_page(profile, c["title"] + " " + c["snippet"], category):
+                    why["does not say dealer / product"] += 1
                     continue
                 score = score_lead(profile, c["title"] + " " + c["snippet"], category)
                 if score < MIN_SCORE:
+                    why["score too low"] += 1
                     continue
                 db.add(DealerLead(
                     company_id=job.company_id, job_id=job.id,
@@ -323,6 +343,11 @@ def _pipeline(db, job: DiscoveryJob) -> None:
                 ))
                 saved += 1
     job.found = saved
+    if saved < job.max_dealers:
+        parts = [f"{n} {reason}" for reason, n in why.most_common() if reason != "looked at"]
+        job.error = (f"Looked at {len(fresh)} new websites out of {len(candidates)} found by the search"
+                     + (f" ({len(candidates) - len(fresh)} already saved earlier). " if len(candidates) > len(fresh) else ". ")
+                     + ("Left out: " + "; ".join(parts) + "." if parts else ""))[:1000]
 
 
 def run_discovery(job_id: int) -> None:

@@ -7,6 +7,7 @@ Safety rules built in:
 - 10 s timeout, max 3 redirects, max 2 MB of HTML, HTML pages only
 """
 import ipaddress
+import time
 import json
 import re
 import socket
@@ -222,8 +223,27 @@ def _cf_decode(hexstr: str) -> str:
 PLACEHOLDER_EMAIL_DOMAINS = {
     "yoursite.com", "yourdomain.com", "yourcompany.com", "yourwebsite.com", "domain.com",
     "example.com", "example.org", "example.net", "email.com", "test.com", "sample.com", "mysite.com",
+    "company.com", "startup.io", "oldco.net", "acme.com", "mycompany.com", "yourbusiness.com",
 }
-PLACEHOLDER_EMAIL_USERS = {"your", "yourname", "name", "username", "user", "email", "youremail", "test", "sample"}
+PLACEHOLDER_EMAIL_USERS = {"your", "yourname", "name", "username", "user", "email", "youremail", "test", "sample",
+                           "john.doe", "j.doe", "jane.doe", "johndoe", "anna"}
+
+
+FREE_MAIL = {"gmail.com", "yahoo.com", "yahoo.in", "yahoo.co.in", "outlook.com", "hotmail.com", "rediffmail.com",
+             "aol.com", "ymail.com", "live.com", "icloud.com"}
+
+
+def _own_emails(emails: list, base_url: str) -> list:
+    """Keep the site's own addresses (info@theirshop.com) and personal mail (gmail ...); drop other companies' addresses
+    found on the page (partners, testimonials). If nothing matches, keep everything rather than lose the contact."""
+    host = (urlparse(base_url).hostname or "").lower().removeprefix("www.")
+    if not host:
+        return emails
+    def mine(e):
+        domain = e.rsplit("@", 1)[-1]
+        return domain in FREE_MAIL or domain == host or domain.endswith("." + host) or host.endswith("." + domain)
+    kept = [e for e in emails if mine(e)]
+    return kept or emails
 
 
 def _is_placeholder_email(e: str) -> bool:
@@ -303,12 +323,22 @@ def _ld_contacts(org: dict):
 
 
 def _phones(soup, text: str, extra_raw=()) -> list:
-    raw = [unquote(a["href"][4:]) for a in soup.select('a[href^="tel:"]')]
-    raw += [m.group(1) or m.group(2) for a in soup.find_all("a", href=True)
-            for m in [WHATSAPP_RE.search(a["href"])] if m]
-    raw += list(extra_raw)
-    raw += [m.group(0) for m in INDIAN_MOBILE_RE.finditer(text)]
-    raw += [m.group(0) for m in INTL_PHONE_RE.finditer(text)]
+    """Numbers the site marks itself (a 'call' link, WhatsApp link, structured data) are trusted first.
+    Numbers that only appear somewhere in the page text are used only when the site marks none, because
+    page text also holds unrelated numbers (other branches, reference numbers, partners)."""
+    marked = [unquote(a["href"][4:]) for a in soup.select('a[href^="tel:"]')]
+    marked += [m.group(1) or m.group(2) for a in soup.find_all("a", href=True)
+               for m in [WHATSAPP_RE.search(a["href"])] if m]
+    marked += list(extra_raw)
+    found = _clean_numbers(marked)
+    if found:
+        return found[:10]
+    in_text = [m.group(0) for m in INDIAN_MOBILE_RE.finditer(text)]
+    in_text += [m.group(0) for m in INTL_PHONE_RE.finditer(text)]
+    return _clean_numbers(in_text)[:10]
+
+
+def _clean_numbers(raw) -> list:
     seen, out = set(), []
     for p in raw:
         d = re.sub(r"\D", "", p)
@@ -323,7 +353,7 @@ def _phones(soup, text: str, extra_raw=()) -> list:
             continue
         seen.add(d)
         out.append(shown)
-    return out[:10]
+    return out
 
 
 GST_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -421,7 +451,7 @@ def extract_profile(html: str, base_url: str) -> dict:
         or (_first_url(icon.get("href"), base_url) if icon else ""),
         "address": _address_from(org.get("address")) or (_clean(address_tag.get_text(" "), 300) if address_tag else "")
         or _address_from_text(text),
-        "emails": emails[:10],
+        "emails": _own_emails(emails, base_url)[:10],
         "phones": _phones(soup, text, ld_phones),
         "gstins": _gstins(text),
         "social_links": _social(soup, base_url, org.get("sameAs", [])),
@@ -487,7 +517,8 @@ def _merge(base: dict, extra: dict) -> None:
     base["products"] = base["products"] or extra["products"]
 
 
-def scrape_seller(url: str, client: httpx.Client = None) -> dict:
+def scrape_seller(url: str, client: httpx.Client = None, deadline: float = None, gst_page: bool = True) -> dict:
+    """deadline (time.monotonic() value): stop fetching extra pages after it, so one slow site cannot hold up a search."""
     own = client is None
     client = client or new_client()
     try:
@@ -495,13 +526,15 @@ def scrape_seller(url: str, client: httpx.Client = None) -> dict:
         data = extract_profile(html, final_url)
         pages = [final_url]
         for extra in _extra_pages(html, final_url):
+            if deadline and time.monotonic() > deadline:
+                break
             try:
                 extra_final, extra_html = fetch_page(extra, client)
             except ScrapeError:
                 continue  # extra pages are optional
             pages.append(extra_final)
             _merge(data, extract_profile(extra_html, extra_final))
-        if not data["gstins"]:  # last try: a terms / privacy / policy page often prints the GSTIN
+        if gst_page and not data["gstins"] and not (deadline and time.monotonic() > deadline):  # last try: a terms / privacy / policy page often prints the GSTIN
             more = _gst_page(html, final_url, pages)
             if more:
                 try:

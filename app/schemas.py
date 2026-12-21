@@ -250,4 +250,4 @@ class DealerLeadOut(ORM):
 
 
 class LeadStatusUpdate(BaseModel):
-    status: Literal["new", "contacted", "ignored"]
+    status: Literal["new", "called", "interested", "not_interested", "not_reachable", "wrong_number", "contacted", "ignored"]

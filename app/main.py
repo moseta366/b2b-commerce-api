@@ -2,11 +2,11 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from .config import settings
 from .database import Base, SessionLocal, engine
-from .models import User, UserRole
+from .models import DiscoveryJob, User, UserRole, utcnow
 from .routers import auth, companies, orders, products, rfq, scrape, discovery
 from .security import hash_password
 
@@ -28,10 +28,28 @@ def bootstrap_admin() -> None:
         db.commit()
 
 
+def fail_stale_jobs() -> int:
+    """A search runs inside this server process. If the server restarted (free hosting does this), the search died
+    with it and its job would stay 'running' forever, so mark such jobs failed with a clear message."""
+    try:
+        with SessionLocal() as db:
+            result = db.execute(
+                update(DiscoveryJob)
+                .where(DiscoveryJob.status.in_(("queued", "running")))
+                .values(status="failed", finished_at=utcnow(),
+                        error="The server restarted while this search was running. Please search again.")
+            )
+            db.commit()
+            return result.rowcount or 0
+    except Exception:  # never stop the server from starting because of this clean-up
+        return 0
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)  # use Alembic migrations for production
     bootstrap_admin()
+    fail_stale_jobs()
     yield
 
 

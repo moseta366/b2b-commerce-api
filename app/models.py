@@ -225,5 +225,5 @@ class DealerLead(Base):
     address: Mapped[str] = mapped_column(Text, default="")
     score: Mapped[int] = mapped_column(default=0)
     source_query: Mapped[str] = mapped_column(Text, default="")
-    status: Mapped[str] = mapped_column(String(20), default="new")  # new | contacted | ignored
+    status: Mapped[str] = mapped_column(String(20), default="new")  # new | called | interested | not_interested | not_reachable | wrong_number | contacted | ignored
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

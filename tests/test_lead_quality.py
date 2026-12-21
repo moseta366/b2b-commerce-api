@@ -83,7 +83,7 @@ def test_india_proof_is_accepted():
     assert has_india_signal({"name": "x", "address": "Vesu, Surat, 395007"}, "", "x.com", None)
     assert has_india_signal({"name": "x"}, "", "shantikrupa.in", None)
     assert has_india_signal({"name": "Sabar Air", "description": "AC dealer in Ahmedabad"}, "", "sabarair.com", None)
-    assert has_india_signal({"name": "x"}, "", "x.com", "Mohali")
+    assert not has_india_signal({"name": "x"}, "", "x.com", "Mohali")  # the searched place alone is no proof
 
 
 def test_us_zip_address_is_foreign():
@@ -112,3 +112,51 @@ def test_landline_area_must_fit_the_address():
     assert tidy_phones(bangalore_line, "MG Road, Bengaluru, Karnataka") == bangalore_line
     assert tidy_phones(["+919822011223"], "Ambala") == ["+919822011223"]   # mobiles are never judged by area
     assert tidy_phones(bangalore_line, "") == bangalore_line               # no address: cannot judge
+
+
+def test_uttarakhand_spellings_and_places():
+    assert normalize_location("Uttrakhand") == "uttarakhand"
+    assert has_india_signal({"name": "Cool Point", "address": "Rajpur Road, Dehradun"}, "", "coolpoint.com", None)
+    assert not gstin_state_matches(["06CKXPM8730L1Z9"], "Uttrakhand")      # Haryana GSTIN in an Uttarakhand search
+
+
+def test_lead_generation_tool_is_not_a_dealer():
+    tool = {"name": "AeroLeads", "description": "B2B contact database and lead generation tool for sales teams", "address": ""}
+    assert looks_foreign_or_unrelated(tool, "")
+
+
+def test_job_left_running_by_a_restart_is_marked_failed():
+    from app.database import Base, SessionLocal, engine
+    from app.main import fail_stale_jobs
+    from app.models import DiscoveryJob
+
+    Base.metadata.create_all(bind=engine)
+    with SessionLocal() as db:
+        job = DiscoveryJob(company_id=1, requested_by=1, source_url="https://x.test/", status="running")
+        done = DiscoveryJob(company_id=1, requested_by=1, source_url="https://y.test/", status="done")
+        db.add_all([job, done])
+        db.commit()
+        job_id, done_id = job.id, done.id
+    assert fail_stale_jobs() >= 1
+    with SessionLocal() as db:
+        assert db.get(DiscoveryJob, job_id).status == "failed"
+        assert "restarted" in db.get(DiscoveryJob, job_id).error
+        assert db.get(DiscoveryJob, done_id).status == "done"
+
+
+def test_slow_site_stops_fetching_extra_pages_after_its_deadline(monkeypatch):
+    import time
+    from app import scraper
+
+    calls = []
+
+    def fake_fetch(url, client):
+        calls.append(url)
+        return url, '<html><body><a href="/contact">Contact</a><a href="/about">About</a><a href="/terms">Terms</a></body></html>'
+
+    monkeypatch.setattr(scraper, "fetch_page", fake_fetch)
+    scraper.scrape_seller("https://slow.test/", deadline=time.monotonic() - 1)  # deadline already passed
+    assert calls == ["https://slow.test/"]          # only the first page; no contact / about / terms pages
+    calls.clear()
+    scraper.scrape_seller("https://slow.test/", deadline=time.monotonic() + 60, gst_page=False)
+    assert "https://slow.test/terms" not in calls and len(calls) >= 2

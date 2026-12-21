@@ -198,7 +198,8 @@ def test_contacts_from_structured_data_cloudflare_and_obfuscated_text():
     assert "info@mosetatest.example" in data["emails"]       # Cloudflare-hidden
     assert "sales@mosetatest.example" in data["emails"]      # written as [at] / [dot]
     assert "+919876543210" in data["phones"]                 # telephone in structured data
-    assert any(p.startswith("+44") for p in data["phones"])  # non-Indian number
+    # the site marks its own numbers, so a number that only appears in the page text is not trusted
+    assert not any(p.startswith("+44") for p in data["phones"])
     assert len(data["phones"]) == len(set(data["phones"]))
 
 
