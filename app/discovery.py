@@ -42,6 +42,14 @@ BLOCKED_DOMAINS = [
     "yellowpages.com", "business-standard.com", "economictimes.indiatimes.com", "trustpilot.com",
     "99acres.com", "magicbricks.com", "urbancompany.com", "quikr.com", "clickindia.com",
     "wikimapia.org", "scribd.com", "slideshare.net", "pdfcoffee.com", "alibaba.com",
+    # AC brands and big chains: they are competitors or manufacturers, not dealers to sell to
+    "daikinindia.com", "daikin.com", "voltas.com", "bluestarindia.com", "bluestarcooling.com",
+    "lloydappliances.com", "lloyd.co.in", "hitachiaircon.com", "hitachi-hli.com", "lg.com",
+    "samsung.com", "carrier.com", "carrierairconditioning.in", "panasonic.com", "godrej.com",
+    "godrejappliances.com", "whirlpoolindia.com", "haier.com", "ifbappliances.com",
+    "mitsubishielectric.in", "ogeneral.in", "ogeneral.com", "havells.com", "croma.com",
+    "reliancedigital.in", "vijaysales.com", "tatacliq.com", "bajajelectricals.com",
+    "orientelectric.com", "crompton.co.in", "symphonylimited.com", "toshiba-india.com",
 ]
 # This app looks for dealers in India: sites from other countries are skipped.
 FOREIGN_SUFFIXES = (".pk", ".ng", ".bd", ".lk", ".np", ".ae", ".sa", ".ke", ".za", ".gh", ".uk", ".us", ".au", ".ph", ".id")
@@ -203,6 +211,12 @@ INDIA_PLACES = (
     "chhattisgarh", "uttarakhand", "assam", "himachal", "goa",
 )
 INDIA_PIN_RE = re.compile(r"\b[1-9]\d{5}\b")
+# A brand or maker looking FOR dealers is a competitor, not a dealer we can sell to.
+RECRUITING_DEALERS = re.compile(
+    r"become (a |an |our )?(authori[sz]ed )?(dealer|distributor)|dealer(ship)? (enquiry|inquiry|opportunit|wanted|required)|"
+    r"distributor(ship)? (enquiry|inquiry|opportunit|wanted|required)|(join|apply for) (our )?(dealer|distributor)|"
+    r"(dealers?|distributors?) (are )?wanted|franchise (enquiry|inquiry|opportunit)|dealer network (enquiry|inquiry)", re.I)
+
 NOT_A_DEALER = re.compile(
     r"market research|research report|consulting|stock exchange|\bblog\b|news|lead generation|b2b contact|"
     r"contact database|email finder|sales intelligence|prospecting|\bcrm\b|saas", re.I)
@@ -236,6 +250,8 @@ def is_dealer_page(profile: dict, snippet: str, category: str) -> bool:
     """A real dealer lead must mention the product AND a dealer-type word (dealer, distributor, supplier...)."""
     text = " ".join([profile.get("name", ""), profile.get("description", ""), snippet]).lower()
     if not mentions_category(text, category):
+        return False
+    if RECRUITING_DEALERS.search(text):
         return False
     if any(word in text for word in STRONG_DEALER_WORDS):
         return True

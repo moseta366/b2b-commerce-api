@@ -13,18 +13,27 @@ class SearchError(Exception):
         self.status_code = status_code
 
 
-def search_web(query: str, max_results: int = 10, exclude_domains=None) -> list:
+def search_web(query: str, max_results: int = 10, exclude_domains=None, country: str | None = "india") -> list:
     """Returns [{"title", "url", "snippet"}, ...]."""
     if not settings.tavily_api_key:
         raise SearchError("Search provider is not configured", 503)
     payload = {"query": query, "max_results": max(1, min(max_results, 20)), "search_depth": "basic"}
     if exclude_domains:
         payload["exclude_domains"] = list(exclude_domains)[:150]
-    try:
-        resp = httpx.post(
-            TAVILY_URL, json=payload, timeout=20,
+    if country:
+        payload["country"] = country  # boosts pages from that country (full lowercase name)
+
+    def _post(body):
+        return httpx.post(
+            TAVILY_URL, json=body, timeout=20,
             headers={"Authorization": f"Bearer {settings.tavily_api_key}"},
         )
+
+    try:
+        resp = _post(payload)
+        if resp.status_code == 400 and "country" in payload:
+            payload.pop("country")  # provider did not accept the country hint: search without it
+            resp = _post(payload)
     except httpx.HTTPError:
         raise SearchError("Could not reach the search provider")
     if resp.status_code in (401, 403):

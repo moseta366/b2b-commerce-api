@@ -207,3 +207,38 @@ def test_lead_output_shows_which_search_found_it():
     from app.schemas import DealerLeadOut
 
     assert "source_query" in DealerLeadOut.model_fields
+
+
+def test_search_sends_india_hint_and_retries_without_it(monkeypatch):
+    from app import search
+
+    monkeypatch.setattr(search.settings, "tavily_api_key", "k", raising=False)
+    sent = []
+
+    class Resp:
+        def __init__(self, code):
+            self.status_code = code
+
+        def json(self):
+            return {"results": [{"title": "t", "url": "https://a.in", "content": "c"}]}
+
+    def fake_post(url, json, **_):
+        sent.append(dict(json))
+        return Resp(400 if "country" in json else 200)
+
+    monkeypatch.setattr(search.httpx, "post", fake_post)
+    out = search.search_web("ac dealers in surat", 5)
+    assert out and out[0]["url"] == "https://a.in"
+    assert sent[0].get("country") == "india"
+    assert "country" not in sent[1]
+
+
+def test_brand_sites_and_dealer_recruiting_pages_are_not_leads():
+    from app import discovery as d
+
+    assert d.is_blocked("www.daikinindia.com".removeprefix("www."))
+    assert d.is_blocked("voltas.com")
+    recruiting = {"name": "Cool Brand AC", "description": "Leading air conditioner maker. Become a dealer today: dealership enquiry open."}
+    assert d.is_dealer_page(recruiting, "", "air conditioner") is False
+    real = {"name": "Sharma Cooling", "description": "Authorized air conditioner dealer and distributor in Surat."}
+    assert d.is_dealer_page(real, "", "air conditioner") is True
