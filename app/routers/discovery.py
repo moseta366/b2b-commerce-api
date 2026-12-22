@@ -1,5 +1,6 @@
 import csv
 import io
+from typing import Literal
 from datetime import timedelta
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
@@ -75,8 +76,12 @@ def _same_search_job_ids(db, company_id, job_id):
     return [j.id for j in others if key(j) == mine]
 
 
-def _lead_query(company_id, job_id, status_, min_score, earlier_job_ids=()):
+def _lead_query(company_id, job_id, status_, min_score, earlier_job_ids=(), scope="uncalled"):
     stmt = select(DealerLead).where(DealerLead.company_id == company_id, DealerLead.score >= min_score)
+    if scope == "all":
+        job_id = None  # everything this company has saved, from every search
+    elif scope == "search":
+        earlier_job_ids = ()
     if job_id:
         # This search's dealers, plus dealers from earlier same searches that still have no call result.
         own = DealerLead.job_id == job_id
@@ -95,11 +100,12 @@ def list_leads(
     min_score: int = 0,
     skip: int = 0,
     limit: int = Query(200, le=200),
+    scope: Literal["uncalled", "all", "search"] = "uncalled",  # all = every saved dealer; search = only this search
     company: Company = Depends(get_company),
     db: Session = Depends(get_db),
 ):
     earlier = _same_search_job_ids(db, company.id, job_id)
-    return db.scalars(_lead_query(company.id, job_id, status_, min_score, earlier).offset(skip).limit(limit)).all()
+    return db.scalars(_lead_query(company.id, job_id, status_, min_score, earlier, scope).offset(skip).limit(limit)).all()
 
 
 def _csv_safe(value) -> str:

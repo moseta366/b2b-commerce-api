@@ -115,6 +115,10 @@ def test_discovery_flow(monkeypatch):
         # once a call result is filled, that dealer is no longer repeated in a later search
         later = c.get(f"{API}/dealer-leads", headers=h, params={"job_id": r2.json()["id"]}).json()
         assert [x["domain"] for x in later] == ["formula.test"]
+        everything = c.get(f"{API}/dealer-leads", headers=h, params={"job_id": r2.json()["id"], "scope": "all"}).json()
+        assert sorted(x["domain"] for x in everything) == ["coolair.test", "formula.test"]  # all saved dealers, any status
+        only_this = c.get(f"{API}/dealer-leads", headers=h, params={"job_id": r2.json()["id"], "scope": "search"}).json()
+        assert only_this == []  # the second search saved nothing new itself
         assert len(c.get(f"{API}/dealer-leads", headers=h, params={"status": "contacted"}).json()) == 1
         csv_text = c.get(f"{API}/dealer-leads/export.csv", headers=h).text
         assert "sales@coolair.test" in csv_text and "'=HYPERLINK" in csv_text and ",=HYPERLINK" not in csv_text
