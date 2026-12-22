@@ -242,3 +242,25 @@ def test_brand_sites_and_dealer_recruiting_pages_are_not_leads():
     assert d.is_dealer_page(recruiting, "", "air conditioner") is False
     real = {"name": "Sharma Cooling", "description": "Authorized air conditioner dealer and distributor in Surat."}
     assert d.is_dealer_page(real, "", "air conditioner") is True
+
+
+def test_several_keywords():
+    from app import discovery as d
+
+    assert d.split_keywords("Air Conditioner, cooler / split ac or Cooler") == ["air conditioner", "cooler", "split ac"]
+    qs = d.build_queries("air conditioner, cooler", "Surat")
+    assert qs[0] == "air conditioner dealers in Surat" and qs[1] == "cooler dealers in Surat"
+    assert d.mentions_category("we sell air cooler and desert coolers", "air conditioner, cooler")
+    assert d.mentions_category("authorised air conditioning dealer", "air conditioner, cooler")
+    assert not d.mentions_category("best air purifier shop", "air conditioner, cooler")  # 'air' alone is not enough
+    assert d.mentions_category("daikin ac showroom", "ac")
+
+
+def test_shops_without_the_word_dealer_now_count():
+    from app import discovery as d
+
+    shop = {"name": "Sharma Cooling Solutions", "description": "AC sales, installation and repair in Pune."}
+    assert d.is_dealer_page(shop, "", "air conditioner, ac")
+    maker = {"name": "Polar Industries", "description": "AC manufacturer and exporter, sales worldwide."}
+    assert not d.is_dealer_page(maker, "", "ac")
+    assert d.SCAN_FACTOR >= 6

@@ -24,7 +24,7 @@ from .scraper import ScrapeError, new_client, scrape_seller
 from .search import SearchError, search_web
 
 MIN_SCORE = 3
-SCAN_FACTOR = 4          # look at up to 4x the requested number of sites
+SCAN_FACTOR = 6          # look at up to 6x the requested number of sites
 BATCH_SIZE = 8           # sites scraped per round
 TIME_BUDGET_SECONDS = 90   # stop waiting for more websites after this long
 SITE_BUDGET_SECONDS = 20   # one website gets at most this long for its extra pages
@@ -83,15 +83,28 @@ def infer_category(profile: dict) -> str:
     return " ".join(w for w, _ in Counter(words).most_common(2))
 
 
+def split_keywords(category: str) -> list:
+    """'air conditioner, cooler' -> ['air conditioner', 'cooler'] (separate with a comma, / or the word 'or')."""
+    parts = [p.strip() for p in re.split(r"[,;/|\n]+|\s+or\s+", (category or "").lower()) if p.strip()]
+    out = []
+    for part in parts:
+        if part not in out:
+            out.append(part)
+    return out[:5]
+
+
 def build_queries(category: str, location: str | None) -> list:
     where = f" in {location}" if location else " in India"
-    return [
-        f"{category} dealers{where}",
-        f"{category} distributor wholesale{where}",
-        f"authorized {category} dealer{where}",
-        f"{category} showroom retailer{where}",
-        f"{category} supplier stockist{where}",
+    templates = [
+        "{c} dealers" + where,
+        "{c} distributor wholesale" + where,
+        "authorized {c} dealer" + where,
+        "{c} showroom retailer" + where,
+        "{c} supplier stockist" + where,
     ]
+    keywords = split_keywords(category) or [category]
+    # one query per keyword first, then the next style of query for each keyword
+    return [t.format(c=k) for t in templates for k in keywords]
 
 
 def queries_needed(max_dealers: int) -> int:
@@ -107,16 +120,26 @@ DIRECTORY_PHONE_COUNT = 7  # a page with this many numbers is a directory or blo
 SYNONYMS = {"ac": ("air condition", "air-condition", "hvac"), "acs": ("air condition", "hvac")}
 
 
+def _word_in(text: str, w: str) -> bool:
+    w = w.rstrip("s") or w
+    key = w[:6] if len(w) >= 7 else w  # 'conditioner' also finds 'conditioning'
+    pattern = (r"\b" + re.escape(key) + r"\b") if len(key) <= 3 else (r"\b" + re.escape(key))
+    return bool(re.search(pattern, text)) or any(syn in text for syn in SYNONYMS.get(w, ()))
+
+
 def mentions_category(text: str, category: str) -> bool:
-    """Whole-word match for short names (ac), prefix match for longer ones, plus a few synonyms."""
-    words = [w.rstrip("s") or w for w in re.findall(r"[a-z]{2,}", category.lower())]
-    for w in words:
-        pattern = (r"\b" + re.escape(w) + r"\b") if len(w) <= 3 else (r"\b" + re.escape(w))
-        if re.search(pattern, text):
+    """True when the text mentions ANY keyword phrase (all words of that phrase). Short names such as 'ac'
+    must be whole words, and 'ac' also finds 'air conditioner'."""
+    phrases = split_keywords(category) or [category]
+    seen_words = False
+    for phrase in phrases:
+        words = re.findall(r"[a-z]{2,}", phrase)
+        if not words:
+            continue
+        seen_words = True
+        if all(_word_in(text, w) for w in words):
             return True
-        if any(syn in text for syn in SYNONYMS.get(w, ())):
-            return True
-    return not words
+    return not seen_words
 
 
 LOCATION_ALIASES = {
@@ -194,6 +217,8 @@ STRONG_DEALER_WORDS = ("dealer", "distributor", "authorized", "authorised", "res
 # Words many Indian shops use instead of "dealer". Accepted only when the page does not look like a factory or exporter.
 WEAK_DEALER_WORDS = ("supplier", "trader", "traders", "trading", "wholesale", "wholesaler", "seller", "sales and service",
                      "sales & service", "sales service", "service centre", "service center", "authorized service")
+SELLING_WORDS = ("sales", "shop", "store", "buy", "price", "enterprise", "enterprises", "agency", "installation",
+                 "service", "services", "repair", "amc", "solutions", "systems", "cooling", "electronics", "electricals")
 MAKER_WORDS = re.compile(r"manufactur|exporter|export house|oem|factory", re.I)
 FOREIGN_WORDS = re.compile(
     r"\b(usa|u\.s\.a?|united states|america|uk|united kingdom|england|canada|australia|dubai|uae|china|"
@@ -255,7 +280,10 @@ def is_dealer_page(profile: dict, snippet: str, category: str) -> bool:
         return False
     if any(word in text for word in STRONG_DEALER_WORDS):
         return True
-    return any(word in text for word in WEAK_DEALER_WORDS) and not MAKER_WORDS.search(text)
+    if MAKER_WORDS.search(text):
+        return False
+    # Not a maker: a business that sells, installs or services the product is a reasonable lead.
+    return any(word in text for word in WEAK_DEALER_WORDS + SELLING_WORDS)
 
 
 def score_lead(profile: dict, snippet: str, category: str) -> int:
@@ -298,7 +326,7 @@ def _pipeline(db, job: DiscoveryJob) -> None:
     location = normalize_location(job.location)
     own_host = host_of(job.source_url)
     seen, candidates = set(), []
-    queries = build_queries(category, location)[: queries_needed(job.max_dealers)]
+    queries = build_queries(category, location)[: max(queries_needed(job.max_dealers), min(5, len(split_keywords(category))))]
     with ThreadPoolExecutor(max_workers=len(queries)) as qpool:  # the searches run side by side, results stay in order
         found_by_query = list(qpool.map(lambda q: (q, search_web(q, 20, BLOCKED_DOMAINS)), queries))
     for query, results in found_by_query:
@@ -361,8 +389,8 @@ def _pipeline(db, job: DiscoveryJob) -> None:
                 continue
             where = " ".join([profile.get("address", ""), profile.get("name", ""), c["title"], c["snippet"], location or ""])
             profile["phones"] = tidy_phones(profile["phones"], where)
-            if not profile["phones"]:  # the point is to call dealers: an Indian phone number is required
-                why["no usable Indian phone number"] += 1
+            if not profile["phones"] and not profile.get("emails"):  # need a way to reach them: phone or email
+                why["no usable Indian phone or email"] += 1
                 continue
             if looks_foreign_or_unrelated(profile, c["title"] + " " + c["snippet"]):
                 why["foreign or not a dealer business"] += 1
