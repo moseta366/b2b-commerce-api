@@ -193,3 +193,16 @@ def test_stuck_search_is_closed(monkeypatch):
             db.commit()
         out = c.get(f"{API}/dealer-discovery/{job_id}", headers=h).json()
         assert out["status"] == "failed" and "too long" in out["error"]
+
+
+def test_search_is_closed_by_the_hard_limit(monkeypatch):
+    import time
+
+    monkeypatch.setattr(discovery, "OVERALL_SECONDS", 0.5)
+    monkeypatch.setattr(discovery, "_pipeline", lambda db, job, stop=None: time.sleep(2))
+    monkeypatch.setattr(settings, "tavily_api_key", "tvly-test")
+    with TestClient(app) as c:
+        h = register(c, "limit@x.com")
+        r = c.post(f"{API}/dealer-discovery", headers=h, json={"url": "https://moseta.test", "location": "Pune"})
+        job = c.get(f"{API}/dealer-discovery/{r.json()['id']}", headers=h).json()
+        assert job["status"] == "failed" and "stopped after about 3 minutes" in job["error"]

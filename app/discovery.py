@@ -3,14 +3,16 @@
 No automatic emailing or calling happens here; it only finds and stores PUBLIC business
 contact details, using the safe scraper (SSRF guard, robots.txt respected).
 """
+import logging
 import re
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from urllib.parse import urlparse
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 try:
     import phonenumbers
@@ -23,6 +25,9 @@ from .models import DealerLead, DiscoveryJob, utcnow
 from .scraper import ScrapeError, new_client, scrape_seller
 from .search import SearchError, search_web
 
+log = logging.getLogger("discovery")
+OVERALL_SECONDS = 170       # hard limit: a search is closed after this, keeping what it has saved
+SEARCH_WAIT_SECONDS = 40    # waiting for the web search
 MIN_SCORE = 3
 SCAN_FACTOR = 6          # look at up to 6x the requested number of sites
 BATCH_SIZE = 8           # sites scraped per round
@@ -315,8 +320,10 @@ def merge_profiles(base: dict, extra: dict) -> None:
     base["products"] = base.get("products") or extra.get("products", [])
 
 
-def _pipeline(db, job: DiscoveryJob) -> None:
-    source = scrape_seller(job.source_url)
+def _pipeline(db, job: DiscoveryJob, stop=None) -> None:
+    t0 = time.monotonic()
+    source = scrape_seller(job.source_url, deadline=time.monotonic() + 25)
+    log.info("job %s: company site read in %.1fs", job.id, time.monotonic() - t0)
     category = (job.category or infer_category(source)).strip()
     if not category:
         raise ScrapeError("Could not work out the product category. Please send 'category' yourself.")
@@ -327,8 +334,22 @@ def _pipeline(db, job: DiscoveryJob) -> None:
     own_host = host_of(job.source_url)
     seen, candidates = set(), []
     queries = build_queries(category, location)[: max(queries_needed(job.max_dealers), min(5, len(split_keywords(category))))]
-    with ThreadPoolExecutor(max_workers=len(queries)) as qpool:  # the searches run side by side, results stay in order
-        found_by_query = list(qpool.map(lambda q: (q, search_web(q, 20, BLOCKED_DOMAINS)), queries))
+    qpool = ThreadPoolExecutor(max_workers=len(queries))  # the searches run side by side, results stay in order
+    qfutures = [(q, qpool.submit(search_web, q, 20, BLOCKED_DOMAINS)) for q in queries]
+    found_by_query, search_error = [], None
+    try:
+        for q, fut in qfutures:
+            try:
+                found_by_query.append((q, fut.result(timeout=SEARCH_WAIT_SECONDS)))
+            except SearchError as exc:
+                search_error = search_error or exc
+            except Exception:
+                log.warning("job %s: search '%s' failed or timed out", job.id, q)
+    finally:
+        qpool.shutdown(wait=False, cancel_futures=True)
+    if not found_by_query and search_error:
+        raise search_error
+    log.info("job %s: web search done in %.1fs", job.id, time.monotonic() - t0)
     for query, results in found_by_query:
         for item in results:
             host = host_of(item["url"])
@@ -371,7 +392,7 @@ def _pipeline(db, job: DiscoveryJob) -> None:
     futures = [pool.submit(work, c) for c in fresh]  # all sites are read side by side; results are used in search order
     try:
         for future in futures:
-            if saved >= job.max_dealers:
+            if saved >= job.max_dealers or (stop is not None and stop.is_set()):
                 break
             left = TIME_BUDGET_SECONDS - (time.monotonic() - started)
             try:
@@ -415,9 +436,11 @@ def _pipeline(db, job: DiscoveryJob) -> None:
                 emails=profile["emails"], phones=profile["phones"], gstins=profile["gstins"],
                 address=profile["address"], score=score, source_query=c["query"],
             ))
+            db.commit()  # keep every dealer as soon as it is found, even if the search is stopped later
             saved += 1
     finally:
         pool.shutdown(wait=False, cancel_futures=True)  # do not wait for sites still being read
+    log.info("job %s: read %s sites, saved %s dealers, total %.1fs", job.id, why["looked at"], saved, time.monotonic() - t0)
     job.found = saved
     if saved < job.max_dealers:
         parts = [f"{n} {reason}" for reason, n in why.most_common() if reason != "looked at"]
@@ -426,25 +449,57 @@ def _pipeline(db, job: DiscoveryJob) -> None:
                      + ("Left out: " + "; ".join(parts) + "." if parts else ""))[:1000]
 
 
-def run_discovery(job_id: int) -> None:
-    """Runs in the background after the API has answered 202."""
+def _run(job_id: int, stop: threading.Event) -> None:
     db = SessionLocal()
     try:
         job = db.get(DiscoveryJob, job_id)
         job.status = "running"
         db.commit()
         try:
-            _pipeline(db, job)
+            _pipeline(db, job, stop)
             job.status = "done"
         except (ScrapeError, SearchError) as exc:
             db.rollback()
             job = db.get(DiscoveryJob, job_id)
             job.status, job.error = "failed", exc.message
         except Exception:  # never leave a job stuck in "running"
+            log.exception("job %s crashed", job_id)
             db.rollback()
             job = db.get(DiscoveryJob, job_id)
             job.status, job.error = "failed", "Unexpected error"
+        if stop.is_set():
+            return  # the hard limit already closed this job
         job.finished_at = utcnow()
         db.commit()
+    finally:
+        db.close()
+
+
+def run_discovery(job_id: int) -> None:
+    """Runs in the background after the API has answered 202. A search never runs longer than OVERALL_SECONDS."""
+    stop, finished = threading.Event(), threading.Event()
+
+    def target():
+        try:
+            _run(job_id, stop)
+        finally:
+            finished.set()
+
+    threading.Thread(target=target, daemon=True).start()
+    if finished.wait(OVERALL_SECONDS):
+        return
+    stop.set()
+    log.warning("job %s hit the %ss limit and was closed", job_id, OVERALL_SECONDS)
+    db = SessionLocal()
+    try:
+        job = db.get(DiscoveryJob, job_id)
+        if job and job.status in ("queued", "running"):
+            n = db.scalar(select(func.count()).select_from(DealerLead).where(DealerLead.job_id == job_id)) or 0
+            job.found = n
+            job.status = "done" if n else "failed"
+            job.error = "The search was stopped after about 3 minutes. " + (
+                f"Showing the {n} dealers found so far." if n else "No dealer was found in that time. Please try again, or try a smaller city.")
+            job.finished_at = utcnow()
+            db.commit()
     finally:
         db.close()

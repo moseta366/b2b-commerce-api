@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 
+import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select, update
@@ -9,6 +10,8 @@ from .database import Base, SessionLocal, engine
 from .models import DiscoveryJob, User, UserRole, utcnow
 from .routers import auth, companies, orders, products, rfq, scrape, discovery
 from .security import hash_password
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")  # shows timings in Render logs
 
 
 def bootstrap_admin() -> None:
